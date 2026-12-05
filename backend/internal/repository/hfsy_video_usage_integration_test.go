@@ -18,7 +18,12 @@ func TestHFsyVideoBillingPrecisionAndDedup(t *testing.T) {
 	user := mustCreateUser(t, client, &service.User{Email: "hfsy-" + uuid.NewString() + "@example.com", Balance: 100, PasswordHash: "hash"})
 	group := mustCreateGroup(t, client, &service.Group{
 		Name: "hfsy-" + uuid.NewString(), Platform: service.PlatformHFsyAPI, RateMultiplier: 1.25,
-		VideoModelPrices: map[string]map[string]float64{"sd-2.5-1080": {"1080p": .025}, "minimax-h3": {"720p": .04}},
+		VideoModelPrices: map[string]map[string]float64{
+			"sd-2.5-1080":            {"1080p": .025},
+			"sd-2.5-4k":              {"4k": .035},
+			"sd-2.5-flash-720-fixed": {"720p": .045},
+			"minimax-h3":             {"720p": .04},
+		},
 	})
 	key := mustCreateApiKey(t, client, &service.APIKey{UserID: user.ID, Key: "sk-hfsy-" + uuid.NewString(), Name: "hfsy", Quota: 100, GroupID: &group.ID})
 	account := mustCreateAccount(t, client, &service.Account{Name: "hfsy-" + uuid.NewString(), Platform: service.PlatformHFsyAPI, Type: service.AccountTypeAPIKey})
@@ -63,6 +68,8 @@ func TestHFsyVideoBillingPrecisionAndDedup(t *testing.T) {
 		want             float64
 	}{
 		{"sd-2.5-1080", "1080p", 30, .9375},
+		{"sd-2.5-4k", "4k", 30, 1.3125},
+		{"sd-2.5-flash-720-fixed", "720p", 30, .05625},
 		{"minimax-h3", "720p", 5, .05},
 	} {
 		input := &service.HFsyVideoRequest{Model: model.name, Prompt: "@image1 moving leaves", Orientation: "landscape", Duration: model.seconds, Images: []string{"https://cdn.example/leaf.png"}}
@@ -96,14 +103,19 @@ func TestHFsyVideoBillingPrecisionAndDedup(t *testing.T) {
 		group.RateMultiplier = originalRate
 		var logCount int
 		var cost float64
-		require.NoError(t, integrationDB.QueryRowContext(ctx, "SELECT count(*),sum(actual_cost) FROM usage_logs WHERE request_id=$1 AND api_key_id=$2", id, key.ID).Scan(&logCount, &cost))
+		var resolution, usageResolution string
+		require.NoError(t, integrationDB.QueryRowContext(ctx, `
+			SELECT count(*), sum(actual_cost), min(video_resolution), min(video_usage->>'resolution')
+			FROM usage_logs WHERE request_id=$1 AND api_key_id=$2`, id, key.ID).Scan(&logCount, &cost, &resolution, &usageResolution))
 		require.Equal(t, 1, logCount)
 		require.Equal(t, model.want, cost)
+		require.Equal(t, model.resolution, resolution)
+		require.Equal(t, model.resolution, usageResolution)
 	}
 
 	var balance, quota string
 	require.NoError(t, integrationDB.QueryRowContext(ctx, "SELECT balance::text FROM users WHERE id=$1", user.ID).Scan(&balance))
 	require.NoError(t, integrationDB.QueryRowContext(ctx, "SELECT quota_used::text FROM api_keys WHERE id=$1", key.ID).Scan(&quota))
-	require.Regexp(t, `^99\.0125(0*)$`, balance)
-	require.Regexp(t, `^0\.9875(0*)$`, quota)
+	require.Regexp(t, `^97\.64375(0*)$`, balance)
+	require.Regexp(t, `^2\.35625(0*)$`, quota)
 }

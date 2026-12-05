@@ -1131,7 +1131,7 @@
                   class="block"
                 >
                   <span class="mb-1 block text-xs text-gray-500 dark:text-gray-400">
-                    {{ resolution.label }} ({{ family.key === 'minimax-h3' ? '$/request' : '$/s' }})
+                    {{ resolution.label }} ({{ isHFsyVideoPerRequest(family.key) ? '$/request' : '$/s' }})
                   </span>
                   <input
                     v-model.number="createForm.video_model_prices[family.key][resolution.key]"
@@ -2727,7 +2727,7 @@
                   class="block"
                 >
                   <span class="mb-1 block text-xs text-gray-500 dark:text-gray-400">
-                    {{ resolution.label }} ({{ family.key === 'minimax-h3' ? '$/request' : '$/s' }})
+                    {{ resolution.label }} ({{ isHFsyVideoPerRequest(family.key) ? '$/request' : '$/s' }})
                   </span>
                   <input
                     v-model.number="editForm.video_model_prices[family.key][resolution.key]"
@@ -4211,6 +4211,7 @@ import ConfirmDialog from "@/components/common/ConfirmDialog.vue";
 import EmptyState from "@/components/common/EmptyState.vue";
 import Select from "@/components/common/Select.vue";
 import PlatformIcon from "@/components/common/PlatformIcon.vue";
+import { isHFsyVideoPerRequest } from "@/constants/hfsyVideoModels";
 import { platformLabel } from "@/utils/platformColors";
 import Icon from "@/components/icons/Icon.vue";
 import GroupI18nField from "@/components/admin/group/GroupI18nField.vue";

@@ -14,8 +14,8 @@ export default {
     perSecond: 'Video per second',
     outputSeconds: 'Requested duration',
     baseUrlHint: 'Defaults to https://www.hfsyapi.cn. The connection test only reads the model list.',
-    billingHint: 'Set a USD rate per model. Seedance bills the requested output seconds, and MiniMax H3 bills once per successful job.',
-    modelPricesHint: 'Enter rates by model in USD per second for Seedance and USD per request for MiniMax H3.',
+    billingHint: 'Set a USD rate per model. Flash 720 Fixed and MiniMax H3 bill once per successful job. Other Seedance models bill the requested output seconds.',
+    modelPricesHint: 'Enter USD per request for Flash 720 Fixed and MiniMax H3, and USD per second for other Seedance models.',
     modeHint: 'The gateway saves prices and multipliers when a job is submitted and settles successful jobs automatically.',
   },
   bailian: {

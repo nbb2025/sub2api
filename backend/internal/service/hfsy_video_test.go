@@ -73,8 +73,10 @@ func TestHFsyVideoModelBounds(t *testing.T) {
 		min, max, image, video, audio int
 	}{
 		{[]string{"sd-2.5-480", "sd-2.5-720", "sd-2.5-1080"}, 4, 30, 30, 10, 10},
-		{[]string{"sd-2.5-flash-480", "sd-2.5-flash-720"}, 4, 30, 10, 5, 5},
+		{[]string{"sd-2.5-4k"}, 4, 30, 30, 0, 10},
+		{[]string{"sd-2.5-flash-480", "sd-2.5-flash-720", "sd-2.5-flash-720-fixed"}, 4, 30, 10, 5, 5},
 		{[]string{"sd-2-fast-480", "sd-2-fast-720", "sd-2-mini-480", "sd-2-mini-720", "sd-2-vip", "sd-2-vip-480", "sd-2-vip-720"}, 5, 15, 9, 3, 3},
+		{[]string{"sd-2-vip-1080", "sd-2-vip-4k"}, 4, 15, 9, 0, 3},
 		{[]string{"minimax-h3"}, 5, 15, 9, 0, 3},
 	} {
 		for _, id := range family.ids {
@@ -107,6 +109,84 @@ func TestHFsyVideoModelBounds(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+func TestHFsyVideoEditAndExtendPreserveSourceFields(t *testing.T) {
+	for _, model := range []string{"sd-2.5-4k", "sd-2.5-flash-720-fixed"} {
+		for _, mode := range []string{"edit", "extend"} {
+			raw := []byte(`{"model":"video-alias","mode":"` + mode + `","prompt":"continue downstream","duration":4,"video_url":"https://cdn.example/source-4s.mp4","images":["https://cdn.example/ref.png"]}`)
+			req, err := ParseHFsyVideoRequest(raw)
+			require.NoError(t, err)
+			require.NoError(t, req.ValidateUpstreamModel(model))
+			body, err := req.upstreamBody(model)
+			require.NoError(t, err)
+			require.JSONEq(t, `{"model":"`+model+`","mode":"`+mode+`","prompt":"continue downstream","duration":4,"video_url":"https://cdn.example/source-4s.mp4","images":["https://cdn.example/ref.png"]}`, string(body))
+		}
+	}
+	for _, test := range []struct{ fields, wantError string }{
+		{`"mode":"edit"`, "video_url"},
+		{`"video_url":"https://cdn.example/source.mp4"`, "mode"},
+		{`"mode":"extend","video_url":"https://media.internal/source.mp4"`, "public HTTP(S)"},
+		{`"mode":"extend","video_url":"https://cdn.example/source.mp4","videos":["https://cdn.example/ref.mp4"]`, "cannot be combined"},
+		{`"mode":"edit","video_url":"https://cdn.example/source.mp4","start_image_url":"https://cdn.example/ref.png"`, "cannot be combined"},
+	} {
+		req, err := ParseHFsyVideoRequest([]byte(`{"model":"sd-2.5-4k","prompt":"continue","duration":4,` + test.fields + `}`))
+		require.NoError(t, err)
+		require.ErrorContains(t, req.ValidateUpstreamModel(req.Model), test.wantError)
+	}
+	req, err := ParseHFsyVideoRequest([]byte(`{"model":"alias","prompt":"continue","orientation":"landscape","duration":5,"mode":"edit","video_url":"https://cdn.example/source.mp4"}`))
+	require.NoError(t, err)
+	for _, model := range []string{"sd-2-vip-1080", "sd-2-vip-4k"} {
+		require.ErrorContains(t, req.ValidateUpstreamModel(model), "unsupported for this model")
+	}
+}
+
+func TestHFsyVideo4KAndFixedTariffsSurviveTaskSnapshot(t *testing.T) {
+	ctx := context.Background()
+	svc := &OpenAIGatewayService{
+		cache: &bailianBillingStateCache{payload: map[string][]byte{}, claims: map[string]bool{}},
+	}
+	group := &Group{ID: 25, Platform: PlatformHFsyAPI, RateMultiplier: 1, VideoModelPrices: NormalizeVideoModelPrices(map[string]map[string]float64{
+		"sd-2.5-4k":              {"2160p": 3.20},
+		"sd-2.5-flash-720-fixed": {"720p": 4.50},
+	})}
+	key := &APIKey{ID: 26, UserID: 27, User: &User{ID: 27}, GroupID: &group.ID, Group: group}
+	account := &Account{ID: 28, Platform: PlatformHFsyAPI, Type: AccountTypeAPIKey}
+	for _, test := range []struct {
+		model, resolution string
+		perRequest        bool
+		price             float64
+	}{
+		{"sd-2.5-4k", "4k", false, 3.20},
+		{"sd-2.5-flash-720-fixed", "720p", true, 4.50},
+	} {
+		t.Run(test.model, func(t *testing.T) {
+			for _, duration := range []int{4, 30} {
+				req := &HFsyVideoRequest{Model: test.model, Prompt: "river", Orientation: "portrait", Ratio: "3:4", Duration: duration}
+				price, estimate, err := svc.SnapshotHFsyVideoPricing(ctx, key, account, req)
+				require.NoError(t, err)
+				require.Equal(t, test.perRequest, price.PerRequest)
+				want := test.price
+				if !test.perRequest {
+					want *= float64(duration)
+				}
+				require.InDelta(t, want, estimate, 1e-9)
+
+				task := GrokVideoPendingBilling{Platform: PlatformHFsyAPI, UpstreamModel: test.model,
+					VideoResolution: test.resolution, VideoDurationSeconds: duration, HFsyPricing: price}
+				require.NoError(t, svc.StoreGrokVideoPendingBilling(ctx, "test-task", key.UserID, key.ID, task))
+				pending, err := svc.LoadGrokVideoPendingBilling(ctx, "test-task", key.UserID, key.ID)
+				require.NoError(t, err)
+				require.NotNil(t, pending)
+				usage, err := pending.HFsyCompletedUsage()
+				require.NoError(t, err)
+				require.Equal(t, test.resolution, usage.Resolution)
+				cost, err := calculateHFsyVideoCost(pending.HFsyPricing, usage)
+				require.NoError(t, err)
+				require.InDelta(t, want, cost.ActualCost, 1e-9)
+			}
+		})
 	}
 }
 

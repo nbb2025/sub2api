@@ -87,6 +87,8 @@ func TestVideoReferenceUploadAuthorizationChecksGroupAndModel(t *testing.T) {
 	}{
 		{service.PlatformHFsyAPI, "minimax-h3", http.StatusOK, false},
 		{service.PlatformHFsyAPI, "sd-2.5-480", http.StatusOK, true},
+		{service.PlatformHFsyAPI, "sd-2.5-4k", http.StatusOK, false},
+		{service.PlatformHFsyAPI, "sd-2.5-flash-720-fixed", http.StatusOK, true},
 		{service.PlatformHFsyAPI, "unknown", http.StatusForbidden, false},
 		{service.PlatformOpenAI, "sd-2.5-480", http.StatusForbidden, false},
 		{service.PlatformHFsyAPI, "", http.StatusOK, false},
@@ -121,7 +123,9 @@ func TestHFsyVideoTaskOwnershipAndCompletion(t *testing.T) {
 			require.Equal(t, service.HFsyVideoCreatePath, req.URL.Path)
 			body, err := io.ReadAll(req.Body)
 			require.NoError(t, err)
-			require.Equal(t, "sd-2.5-1080", gjson.GetBytes(body, "model").String())
+			require.Equal(t, "sd-2.5-4k", gjson.GetBytes(body, "model").String())
+			require.Equal(t, "extend", gjson.GetBytes(body, "mode").String())
+			require.Equal(t, "https://cdn.example/original.mp4", gjson.GetBytes(body, "video_url").String())
 			require.Equal(t, int64(30), gjson.GetBytes(body, "duration").Int())
 		} else {
 			require.Equal(t, "/v1/video/query/task_seedance", req.URL.Path)
@@ -133,7 +137,7 @@ func TestHFsyVideoTaskOwnershipAndCompletion(t *testing.T) {
 	h.HFsyVideo(c)
 	require.Equal(t, http.StatusBadRequest, w.Code)
 	require.Zero(t, upstream.calls)
-	c, w = hfsyMediaTestContext(context.Background(), http.MethodPost, "", `{"model":"sd-2.5-1080","prompt":"leaf","orientation":"landscape","duration":30}`)
+	c, w = hfsyMediaTestContext(context.Background(), http.MethodPost, "", `{"model":"sd-2.5-4k","prompt":"Continue the scene","mode":"extend","video_url":"https://cdn.example/original.mp4","duration":30}`)
 	h.HFsyVideo(c)
 	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
 	require.Equal(t, "task_seedance", gjson.GetBytes(w.Body.Bytes(), "id").String())
@@ -162,5 +166,8 @@ func TestHFsyVideoTaskOwnershipAndCompletion(t *testing.T) {
 	require.Len(t, usage.logs, 1)
 	require.Equal(t, "30", usage.logs[0].VideoUsage.Duration.String())
 	require.Equal(t, service.PlatformHFsyAPI, usage.logs[0].VideoUsage.Provider)
+	require.Equal(t, "4k", usage.logs[0].VideoUsage.Resolution)
+	require.NotNil(t, usage.logs[0].VideoResolution)
+	require.Equal(t, "4k", *usage.logs[0].VideoResolution)
 	slots.assertReleased(t)
 }

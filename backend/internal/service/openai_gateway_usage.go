@@ -471,10 +471,11 @@ func (s *OpenAIGatewayService) RecordUsage(ctx context.Context, input *OpenAIRec
 	isVideoUsage := isGrokVideoUsageResult(result, billingModels)
 	if isVideoUsage {
 		usageLog.VideoCount = result.VideoCount
-		usageLog.VideoResolution = optionalTrimmedStringPtr(NormalizeVideoBillingResolutionOrDefault(result.VideoResolution))
 		if result.VideoUsage != nil {
 			usageLog.VideoUsage = result.VideoUsage
+			usageLog.VideoResolution = optionalTrimmedStringPtr(result.VideoUsage.Resolution)
 		} else {
+			usageLog.VideoResolution = optionalTrimmedStringPtr(NormalizeVideoBillingResolutionOrDefault(result.VideoResolution))
 			videoDurationSeconds := NormalizeVideoBillingDurationSecondsOrDefault(result.VideoDurationSeconds)
 			usageLog.VideoDurationSeconds = &videoDurationSeconds
 		}

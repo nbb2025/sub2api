@@ -6,6 +6,7 @@ const (
 	VideoBillingResolution480P  = "480p"
 	VideoBillingResolution720P  = "720p"
 	VideoBillingResolution1080P = "1080p"
+	VideoBillingResolution4K    = "4k"
 )
 
 // xAI 视频生成按秒计费，duration 请求参数允许 1-15 秒；未指定时上游默认生成 8 秒。
@@ -31,9 +32,8 @@ func NormalizeVideoBillingDurationSecondsOrDefault(durationSeconds int) int {
 	return durationSeconds
 }
 
-// LookupVideoBillingResolution 归一化分辨率并报告是否为已知档位。
-// 配置解析路径必须用它而不是 OrDefault：把无法识别的档位（如 "4k"、拼错的
-// "1080i"）静默折算成 480p，会让管理员配的高分辨率单价被挂到低分辨率档上。
+// LookupVideoBillingResolution 归一化 Grok 和 Wan 使用的标准计费档位。
+// 型号专用的 4K 单价通过 video_model_prices 单独处理。
 func LookupVideoBillingResolution(resolution string) (string, bool) {
 	switch strings.ToLower(strings.TrimSpace(resolution)) {
 	case "480", "480p", "sd":

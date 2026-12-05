@@ -52,8 +52,18 @@ func CanonicalGrokImagineVideoPriceFamily(model string) string {
 	}
 }
 
+func lookupVideoModelPriceResolution(resolution string, allow4K bool) (string, bool) {
+	if allow4K {
+		switch strings.ToLower(strings.TrimSpace(resolution)) {
+		case "4k", "2160p", "2160":
+			return VideoBillingResolution4K, true
+		}
+	}
+	return LookupVideoBillingResolution(resolution)
+}
+
 // NormalizeVideoModelPrices cleans and canonicalizes a per-model resolution map.
-// Keys become price families; tiers use 480p/720p/1080p. Negative prices dropped.
+// Keys become price families. Non-Grok model tariffs can also include a 4K tier.
 //
 // Model keys are walked in sorted order rather than in Go map order: several
 // aliases can canonicalize onto the same family, and an unordered walk would
@@ -76,6 +86,7 @@ func NormalizeVideoModelPrices(in map[string]map[string]float64) map[string]map[
 			continue
 		}
 		family := CanonicalGrokImagineVideoPriceFamily(modelKey)
+		allow4K := family == ""
 		if family == "" {
 			key := strings.ToLower(strings.TrimSpace(modelKey))
 			switch key {
@@ -102,7 +113,7 @@ func NormalizeVideoModelPrices(in map[string]map[string]float64) map[string]map[
 			if price < 0 {
 				continue
 			}
-			tier, ok := LookupVideoBillingResolution(tierKey)
+			tier, ok := lookupVideoModelPriceResolution(tierKey, allow4K)
 			if !ok {
 				slog.Warn("video_model_prices_unknown_resolution_dropped",
 					"model_key", modelKey,
@@ -130,12 +141,13 @@ func NormalizeVideoModelPrices(in map[string]map[string]float64) map[string]map[
 	return out
 }
 
-// LookupVideoModelPrice returns a per-second price from a model×resolution map, or nil.
+// LookupVideoModelPrice returns the price of the model's billing unit at the resolution.
 func LookupVideoModelPrice(prices map[string]map[string]float64, model, resolution string) *float64 {
 	if len(prices) == 0 {
 		return nil
 	}
 	family := CanonicalGrokImagineVideoPriceFamily(model)
+	allow4K := family == ""
 	if family == "" {
 		family = strings.ToLower(strings.TrimSpace(model))
 	}
@@ -146,7 +158,10 @@ func LookupVideoModelPrice(prices map[string]map[string]float64, model, resoluti
 	if !ok || len(tierPrices) == 0 {
 		return nil
 	}
-	tier := NormalizeVideoBillingResolutionOrDefault(resolution)
+	tier, known := lookupVideoModelPriceResolution(resolution, allow4K)
+	if !known {
+		tier = VideoBillingResolution480P
+	}
 	if price, ok := tierPrices[tier]; ok {
 		p := price
 		return &p

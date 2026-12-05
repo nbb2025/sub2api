@@ -25,6 +25,14 @@ const (
 	OpenAIEndpointCapabilityHFsyVideo OpenAIEndpointCapability = "hfsy_video"
 )
 
+type hfsySourceVideoPolicy uint8
+
+const (
+	hfsySourceVideoPassthrough hfsySourceVideoPolicy = iota
+	hfsySourceVideoDisabled
+	hfsySourceVideoEditAndExtend
+)
+
 type hfsyVideoModelSpec struct {
 	resolution                      string
 	minSeconds, maxSeconds          int
@@ -34,25 +42,31 @@ type hfsyVideoModelSpec struct {
 	frames, requireTags             bool
 	requireImage, videoNeedsImage   bool
 	ultrawide                       bool
+	orientationOnly                 bool
+	sourceVideo                     hfsySourceVideoPolicy
 	perRequest                      bool
 }
 
 var hfsyVIP480 = hfsyVideoModelSpec{resolution: "480p", minSeconds: 5, maxSeconds: 15, maxPrompt: 10000, maxImages: 9, maxVideos: 3, maxAudios: 3, videoNeedsImage: true, ultrawide: true, requireTags: true}
 
 var hfsyVideoModels = map[string]hfsyVideoModelSpec{
-	"sd-2.5-480":       {resolution: "480p", minSeconds: 4, maxSeconds: 30, maxPrompt: 10000, maxImages: 30, maxVideos: 10, maxAudios: 10, frames: true, requireTags: true},
-	"sd-2.5-720":       {resolution: "720p", minSeconds: 4, maxSeconds: 30, maxPrompt: 10000, maxImages: 30, maxVideos: 10, maxAudios: 10, frames: true, requireTags: true},
-	"sd-2.5-1080":      {resolution: "1080p", minSeconds: 4, maxSeconds: 30, maxPrompt: 10000, maxImages: 30, maxVideos: 10, maxAudios: 10, frames: true, requireTags: true},
-	"sd-2.5-flash-480": {resolution: "480p", minSeconds: 4, maxSeconds: 30, maxPrompt: 10000, maxImages: 10, maxVideos: 5, maxAudios: 5, frames: true, requireTags: true},
-	"sd-2.5-flash-720": {resolution: "720p", minSeconds: 4, maxSeconds: 30, maxPrompt: 10000, maxImages: 10, maxVideos: 5, maxAudios: 5, frames: true, requireTags: true},
-	"sd-2-fast-480":    {resolution: "480p", minSeconds: 5, maxSeconds: 15, maxPrompt: 10000, maxImages: 9, maxVideos: 3, maxAudios: 3, videoNeedsImage: true, ultrawide: true},
-	"sd-2-fast-720":    {resolution: "720p", minSeconds: 5, maxSeconds: 15, maxPrompt: 10000, maxImages: 9, maxVideos: 3, maxAudios: 3, videoNeedsImage: true, ultrawide: true},
-	"sd-2-mini-480":    {resolution: "480p", minSeconds: 5, maxSeconds: 15, maxPrompt: 10000, maxImages: 9, maxVideos: 3, maxAudios: 3, videoNeedsImage: true, ultrawide: true},
-	"sd-2-mini-720":    {resolution: "720p", minSeconds: 5, maxSeconds: 15, maxPrompt: 10000, maxImages: 9, maxVideos: 3, maxAudios: 3, videoNeedsImage: true, ultrawide: true},
-	"sd-2-vip":         hfsyVIP480,
-	"sd-2-vip-480":     hfsyVIP480,
-	"sd-2-vip-720":     {resolution: "720p", minSeconds: 5, maxSeconds: 15, maxPrompt: 10000, maxImages: 9, maxVideos: 3, maxAudios: 3, videoNeedsImage: true, ultrawide: true, requireTags: true},
-	"minimax-h3":       {resolution: "720p", minSeconds: 5, maxSeconds: 15, maxPrompt: 7000, maxImages: 9, maxAudios: 3, maxImageBytes: 20_000_000, requireImage: true, perRequest: true},
+	"sd-2.5-480":             {resolution: "480p", minSeconds: 4, maxSeconds: 30, maxPrompt: 10000, maxImages: 30, maxVideos: 10, maxAudios: 10, frames: true, requireTags: true},
+	"sd-2.5-720":             {resolution: "720p", minSeconds: 4, maxSeconds: 30, maxPrompt: 10000, maxImages: 30, maxVideos: 10, maxAudios: 10, frames: true, requireTags: true},
+	"sd-2.5-1080":            {resolution: "1080p", minSeconds: 4, maxSeconds: 30, maxPrompt: 10000, maxImages: 30, maxVideos: 10, maxAudios: 10, frames: true, requireTags: true},
+	"sd-2.5-4k":              {resolution: VideoBillingResolution4K, minSeconds: 4, maxSeconds: 30, maxPrompt: 10000, maxImages: 30, maxAudios: 10, frames: true, requireTags: true, sourceVideo: hfsySourceVideoEditAndExtend},
+	"sd-2.5-flash-480":       {resolution: "480p", minSeconds: 4, maxSeconds: 30, maxPrompt: 10000, maxImages: 10, maxVideos: 5, maxAudios: 5, frames: true, requireTags: true},
+	"sd-2.5-flash-720":       {resolution: "720p", minSeconds: 4, maxSeconds: 30, maxPrompt: 10000, maxImages: 10, maxVideos: 5, maxAudios: 5, frames: true, requireTags: true},
+	"sd-2.5-flash-720-fixed": {resolution: "720p", minSeconds: 4, maxSeconds: 30, maxPrompt: 10000, maxImages: 10, maxVideos: 5, maxAudios: 5, frames: true, requireTags: true, sourceVideo: hfsySourceVideoEditAndExtend, perRequest: true},
+	"sd-2-fast-480":          {resolution: "480p", minSeconds: 5, maxSeconds: 15, maxPrompt: 10000, maxImages: 9, maxVideos: 3, maxAudios: 3, videoNeedsImage: true, ultrawide: true},
+	"sd-2-fast-720":          {resolution: "720p", minSeconds: 5, maxSeconds: 15, maxPrompt: 10000, maxImages: 9, maxVideos: 3, maxAudios: 3, videoNeedsImage: true, ultrawide: true},
+	"sd-2-mini-480":          {resolution: "480p", minSeconds: 5, maxSeconds: 15, maxPrompt: 10000, maxImages: 9, maxVideos: 3, maxAudios: 3, videoNeedsImage: true, ultrawide: true},
+	"sd-2-mini-720":          {resolution: "720p", minSeconds: 5, maxSeconds: 15, maxPrompt: 10000, maxImages: 9, maxVideos: 3, maxAudios: 3, videoNeedsImage: true, ultrawide: true},
+	"sd-2-vip":               hfsyVIP480,
+	"sd-2-vip-480":           hfsyVIP480,
+	"sd-2-vip-720":           {resolution: "720p", minSeconds: 5, maxSeconds: 15, maxPrompt: 10000, maxImages: 9, maxVideos: 3, maxAudios: 3, videoNeedsImage: true, ultrawide: true, requireTags: true},
+	"sd-2-vip-1080":          {resolution: "1080p", minSeconds: 4, maxSeconds: 15, maxPrompt: 10000, maxImages: 9, maxAudios: 3, ultrawide: true, requireTags: true, sourceVideo: hfsySourceVideoDisabled},
+	"sd-2-vip-4k":            {resolution: VideoBillingResolution4K, minSeconds: 4, maxSeconds: 15, maxPrompt: 10000, maxImages: 9, maxAudios: 3, ultrawide: true, requireTags: true, sourceVideo: hfsySourceVideoDisabled},
+	"minimax-h3":             {resolution: "720p", minSeconds: 5, maxSeconds: 15, maxPrompt: 7000, maxImages: 9, maxAudios: 3, maxImageBytes: 20_000_000, requireImage: true, orientationOnly: true, perRequest: true},
 }
 
 var hfsyReferenceTag = regexp.MustCompile(`(?i)@(image|video|audio|图片|视频|音频)?([0-9]+)\b`)
@@ -186,6 +200,30 @@ func (r *HFsyVideoRequest) validateMediaURLs() error {
 	return nil
 }
 
+func (r *HFsyVideoRequest) validateSourceVideoMode(policy hfsySourceVideoPolicy, frames bool) (bool, error) {
+	if policy == hfsySourceVideoPassthrough {
+		return false, nil
+	}
+	mode := gjson.GetBytes(r.raw, "mode")
+	source := gjson.GetBytes(r.raw, "video_url")
+	if !mode.Exists() && !source.Exists() {
+		return false, nil
+	}
+	if policy == hfsySourceVideoDisabled {
+		return false, fmt.Errorf("mode and video_url are unsupported for this model")
+	}
+	if mode.Type != gjson.String || (mode.Str != "edit" && mode.Str != "extend") {
+		return false, fmt.Errorf("mode must be edit or extend when supplying a source video")
+	}
+	if source.Type != gjson.String || !validHFsyMediaURL(source.Str) {
+		return false, fmt.Errorf("edit and extend require a public HTTP(S) video_url")
+	}
+	if frames || r.Videos != nil {
+		return false, fmt.Errorf("edit and extend cannot be combined with frame images or videos")
+	}
+	return true, nil
+}
+
 func (r *HFsyVideoRequest) validate(spec hfsyVideoModelSpec) error {
 	if r.Duration < spec.minSeconds || r.Duration > spec.maxSeconds {
 		return fmt.Errorf("duration must be an integer between %d and %d seconds", spec.minSeconds, spec.maxSeconds)
@@ -194,6 +232,10 @@ func (r *HFsyVideoRequest) validate(spec hfsyVideoModelSpec) error {
 		return fmt.Errorf("prompt exceeds %d characters", spec.maxPrompt)
 	}
 	frames := r.StartImageURL != "" || r.EndImageURL != ""
+	sourceVideoMode, err := r.validateSourceVideoMode(spec.sourceVideo, frames)
+	if err != nil {
+		return err
+	}
 	if frames {
 		if !spec.frames || r.StartImageURL == "" {
 			return fmt.Errorf("frame mode requires a supported model and start_image_url")
@@ -203,11 +245,11 @@ func (r *HFsyVideoRequest) validate(spec hfsyVideoModelSpec) error {
 		}
 		return nil
 	}
-	if r.Orientation != "landscape" && r.Orientation != "portrait" {
+	if (!sourceVideoMode || r.Orientation != "") && r.Orientation != "landscape" && r.Orientation != "portrait" {
 		return fmt.Errorf("orientation must be landscape or portrait")
 	}
 	if r.Ratio != "" {
-		if spec.perRequest {
+		if spec.orientationOnly {
 			return fmt.Errorf("use orientation to select the MiniMax H3 aspect ratio")
 		}
 		switch r.Ratio {
@@ -237,7 +279,7 @@ func (r *HFsyVideoRequest) validate(spec hfsyVideoModelSpec) error {
 	if len(r.Videos)*3 > 15 || len(r.Audios)*3 > 15 {
 		return fmt.Errorf("reference videos and reference audio must each total at most 15 seconds")
 	}
-	if total := len(r.Images) + len(r.Videos) + len(r.Audios); total > 0 {
+	if total := len(r.Images) + len(r.Videos) + len(r.Audios); total > 0 && !sourceVideoMode {
 		tags := hfsyReferenceTag.FindAllStringSubmatch(r.Prompt, -1)
 		if spec.requireTags && len(tags) == 0 {
 			return fmt.Errorf("reference media requires @image1, @video1 or @audio1 tags in the prompt")

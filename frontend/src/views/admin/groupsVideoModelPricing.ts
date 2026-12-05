@@ -6,6 +6,8 @@ export const grokVideoPriceResolutions = [
   { key: '1080p', label: '1080p' }
 ] as const
 
+const hfsyVideoPriceResolutions = [...grokVideoPriceResolutions, { key: '4k', label: '4K' }] as const
+
 export const grokVideoPriceFamilies = [
   { key: 'grok-imagine-video', label: 'grok-imagine-video' },
   { key: 'grok-imagine-video-1.5', label: 'grok-imagine-video-1.5' }
@@ -29,8 +31,9 @@ function normalizePrice(value: unknown): number | null {
   return Number.isFinite(price) && price >= 0 ? price : null
 }
 
-function emptyTiers(): Record<string, number | string | null> {
-  return Object.fromEntries(grokVideoPriceResolutions.map(({ key }) => [key, null]))
+function emptyTiers(platform: string): Record<string, number | string | null> {
+  const resolutions = platform === 'video-lt' ? hfsyVideoPriceResolutions : grokVideoPriceResolutions
+  return Object.fromEntries(resolutions.map(({ key }) => [key, null]))
 }
 
 // Keep unknown families from an existing group so a future backend catalog is
@@ -44,7 +47,7 @@ export function createVideoModelPricesForm(
   for (const [rawFamily, rawTiers] of Object.entries(prices ?? {})) {
     const family = normalizeFamily(rawFamily)
     if (!family || !rawTiers || typeof rawTiers !== 'object') continue
-    form[family] = emptyTiers()
+    form[family] = emptyTiers(platform)
     for (const [rawResolution, rawPrice] of Object.entries(rawTiers)) {
       const price = normalizePrice(rawPrice)
       if (price !== null) form[family][rawResolution.trim().toLowerCase()] = price
@@ -52,7 +55,7 @@ export function createVideoModelPricesForm(
   }
 
   for (const { key } of videoPriceFamilies(platform)) {
-    form[key] ??= emptyTiers()
+    form[key] ??= emptyTiers(platform)
   }
   return form
 }
@@ -82,7 +85,7 @@ function videoPriceFamilies(platform: string) {
 export function videoModelPriceResolutions(platform: string, model: string) {
   if (platform !== 'video-lt') return grokVideoPriceResolutions
   const spec = hfsyVideoModels.find(({ id }) => id === model)
-  return spec ? grokVideoPriceResolutions.filter(({ key }) => key === spec.resolution) : grokVideoPriceResolutions
+  return spec ? hfsyVideoPriceResolutions.filter(({ key }) => key === spec.resolution) : grokVideoPriceResolutions
 }
 
 export function videoModelPriceFamilyRows(form: VideoModelPricesForm, platform = 'grok') {

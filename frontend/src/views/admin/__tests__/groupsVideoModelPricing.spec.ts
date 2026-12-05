@@ -1,12 +1,27 @@
 import { describe, expect, it } from 'vitest'
 
+import { isHFsyVideoPerRequest } from '@/constants/hfsyVideoModels'
 import {
   createVideoModelPricesForm,
   serializeVideoModelPrices,
-  videoModelPriceFamilyRows
+  videoModelPriceFamilyRows,
+  videoModelPriceResolutions
 } from '../groupsVideoModelPricing'
 
 describe('Grok video model pricing form', () => {
+  it('edits and serializes HFsy 4K and fixed task tariffs', () => {
+    const form = createVideoModelPricesForm(undefined, 'video-lt')
+    expect(videoModelPriceResolutions('video-lt', 'sd-2.5-4k')).toEqual([{ key: '4k', label: '4K' }])
+    expect(videoModelPriceResolutions('video-lt', 'sd-2-vip-1080')).toEqual([{ key: '1080p', label: '1080p' }])
+    expect(isHFsyVideoPerRequest('sd-2.5-flash-720-fixed')).toBe(true)
+    expect(isHFsyVideoPerRequest('sd-2.5-flash-720')).toBe(false)
+    form['sd-2.5-4k']['4k'] = 3.20
+    form['sd-2.5-flash-720-fixed']['720p'] = 4.50
+    expect(serializeVideoModelPrices(form)).toEqual({
+      'sd-2.5-4k': { '4k': 3.20 },
+      'sd-2.5-flash-720-fixed': { '720p': 4.50 }
+    })
+  })
   it('keeps Wan standard and prime rates independent with eight decimal places', () => {
     const form = createVideoModelPricesForm({ 'wan-friendly': { '720p': 0.01234567 } }, 'bailian')
     form['wan3.0-video']['1080p'] = 0.02345678

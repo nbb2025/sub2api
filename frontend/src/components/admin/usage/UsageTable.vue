@@ -155,7 +155,7 @@
         <template #cell-billing_mode="{ row }">
           <span class="inline-flex items-center rounded px-2 py-0.5 text-xs font-medium" :class="getBillingModeBadgeClass(getDisplayBillingMode(row))">
             {{ row.video_usage?.provider === 'video-lt'
-              ? t(row.upstream_model === 'minimax-h3' || row.model === 'minimax-h3' ? 'hfsyapi.perRequest' : 'hfsyapi.perSecond')
+              ? t(isHFsyVideoPerRequest(row.upstream_model) || isHFsyVideoPerRequest(row.model) ? 'hfsyapi.perRequest' : 'hfsyapi.perSecond')
               : row.video_usage?.provider === 'bailian' ? t('bailian.billingMode') : getBillingModeLabel(getDisplayBillingMode(row), t) }}
           </span>
         </template>
@@ -629,6 +629,7 @@ function accountBilled(row: { total_cost?: number | null; account_stats_cost?: n
 
 
 import DataTable from '@/components/common/DataTable.vue'
+import { isHFsyVideoPerRequest } from '@/constants/hfsyVideoModels'
 import EmptyState from '@/components/common/EmptyState.vue'
 import IpGeoCell from '@/components/common/IpGeoCell.vue'
 import Icon from '@/components/icons/Icon.vue'
