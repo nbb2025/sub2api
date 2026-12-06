@@ -5,8 +5,7 @@ import (
 	"context"
 	"errors"
 	"io"
-	"mime"
-	"mime/multipart"
+	"mime/quotedprintable"
 	"net"
 	"net/mail"
 	"strings"
@@ -602,30 +601,19 @@ func (s *notificationEmailTestSMTPServer) lastMessage() string {
 	return s.messageBodies[len(s.messageBodies)-1]
 }
 
-func (s *notificationEmailTestSMTPServer) lastMessageAlternatives(t *testing.T) (plain, html string) {
+func (s *notificationEmailTestSMTPServer) lastMessageBody(t *testing.T) string {
 	t.Helper()
 
 	message, err := mail.ReadMessage(strings.NewReader(s.lastMessage()))
 	require.NoError(t, err)
-	messageType, params, err := mime.ParseMediaType(message.Header.Get("Content-Type"))
-	require.NoError(t, err)
-	require.Equal(t, "multipart/alternative", messageType)
 
-	reader := multipart.NewReader(message.Body, params["boundary"])
-	var bodies [2]string
-	for index, expected := range []string{"text/plain", "text/html"} {
-		part, err := reader.NextPart()
-		require.NoError(t, err)
-		partType, _, err := mime.ParseMediaType(part.Header.Get("Content-Type"))
-		require.NoError(t, err)
-		require.Equal(t, expected, partType)
-		body, err := io.ReadAll(part)
-		require.NoError(t, err)
-		bodies[index] = string(body)
+	bodyReader := io.Reader(message.Body)
+	if strings.EqualFold(message.Header.Get("Content-Transfer-Encoding"), "quoted-printable") {
+		bodyReader = quotedprintable.NewReader(message.Body)
 	}
-	_, err = reader.NextPart()
-	require.ErrorIs(t, err, io.EOF)
-	return bodies[0], bodies[1]
+	body, err := io.ReadAll(bodyReader)
+	require.NoError(t, err)
+	return string(body)
 }
 
 func (s *notificationEmailTestSMTPServer) close() {

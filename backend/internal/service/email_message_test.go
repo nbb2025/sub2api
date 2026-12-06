@@ -6,7 +6,6 @@ import (
 	"bytes"
 	"io"
 	"mime"
-	"mime/multipart"
 	"mime/quotedprintable"
 	"net/mail"
 	"regexp"
@@ -22,16 +21,7 @@ func TestBuildSMTPMessageProducesStandardsCompliantMIME(t *testing.T) {
 		From:     "reply@example.com",
 		FromName: "Sub2API 通知",
 	}
-	body := `<html>
-<head><title>不重复输出的标题</title></head>
-<body>
-<span style="display: none !important">隐藏的预览文字</span>
-<p><img src="https://ai.iagent.dev/brand/iagent-mark.png" alt="">iAgent</p>
-<p>验证码：<strong>123456</strong> &amp; ready</p>
-<p><a href="https://example.com/reset?token=one&amp;other=two">打开链接</a></p>
-<table><tr><th>订单</th><td>DEMO-42</td></tr></table>
-</body>
-</html>`
+	body := "<html>\n<body>验证码：123456 &amp; ready</body>\n</html>"
 
 	message, err := buildSMTPMessage(config, "User <user@example.net>", "邮箱验证码", body)
 	require.NoError(t, err)
@@ -59,34 +49,16 @@ func TestBuildSMTPMessageProducesStandardsCompliantMIME(t *testing.T) {
 	require.NoError(t, err)
 	require.Regexp(t, regexp.MustCompile(`^<[0-9a-f]{32}@example\.com>$`), parsed.Header.Get("Message-ID"))
 	require.Equal(t, "1.0", parsed.Header.Get("MIME-Version"))
-	require.Empty(t, parsed.Header.Get("Content-Transfer-Encoding"))
+	require.Equal(t, "quoted-printable", parsed.Header.Get("Content-Transfer-Encoding"))
 
 	mediaType, params, err := mime.ParseMediaType(parsed.Header.Get("Content-Type"))
 	require.NoError(t, err)
-	require.Equal(t, "multipart/alternative", mediaType)
-	require.NotEmpty(t, params["boundary"])
+	require.Equal(t, "text/html", mediaType)
+	require.Equal(t, "UTF-8", params["charset"])
 
-	reader := multipart.NewReader(parsed.Body, params["boundary"])
-	for _, alternative := range []struct {
-		mediaType string
-		content   string
-	}{
-		{"text/plain", "iAgent\r\n\r\n验证码：123456 & ready\r\n\r\n打开链接 (https://example.com/reset?token=one&other=two)\r\n\r\n订单 DEMO-42"},
-		{"text/html", strings.ReplaceAll(body, "\n", "\r\n")},
-	} {
-		part, err := reader.NextRawPart()
-		require.NoError(t, err)
-		mediaType, params, err := mime.ParseMediaType(part.Header.Get("Content-Type"))
-		require.NoError(t, err)
-		require.Equal(t, alternative.mediaType, mediaType)
-		require.Equal(t, "UTF-8", params["charset"])
-		require.Equal(t, "quoted-printable", part.Header.Get("Content-Transfer-Encoding"))
-		decodedBody, err := io.ReadAll(quotedprintable.NewReader(part))
-		require.NoError(t, err)
-		require.Equal(t, alternative.content, string(decodedBody))
-	}
-	_, err = reader.NextRawPart()
-	require.ErrorIs(t, err, io.EOF)
+	decodedBody, err := io.ReadAll(quotedprintable.NewReader(parsed.Body))
+	require.NoError(t, err)
+	require.Equal(t, strings.ReplaceAll(body, "\n", "\r\n"), string(decodedBody))
 }
 
 func TestBuildSMTPMessagePreventsHeaderInjection(t *testing.T) {
