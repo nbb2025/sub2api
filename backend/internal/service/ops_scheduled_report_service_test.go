@@ -131,9 +131,11 @@ func TestOpsScheduledReportLegacyTemplateReceivesSummaryHTML(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, 1, attempts)
 	require.Equal(t, int64(1), smtpServer.messageCount())
-	messageBody := smtpServer.lastMessageBody(t)
-	require.Contains(t, messageBody, `<section data-template="legacy">`)
-	require.Contains(t, messageBody, `<h2>日报</h2>`)
+	plain, html := smtpServer.lastMessageAlternatives(t)
+	require.Contains(t, plain, "日报")
+	require.Contains(t, plain, "Total Requests: 0")
+	require.Contains(t, html, `<section data-template="legacy">`)
+	require.Contains(t, html, `<h2>日报</h2>`)
 }
 
 func TestFormatOpsReportIntegerGroupsDigits(t *testing.T) {
