@@ -6,9 +6,12 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"mime"
+	"mime/multipart"
 	"mime/quotedprintable"
 	"net/mail"
+	"net/textproto"
 	"strings"
 	"time"
 )
@@ -57,16 +60,22 @@ func buildSMTPMessage(config *SMTPConfig, to, subject, body string) (smtpMessage
 	fmt.Fprintf(&message, "Date: %s\r\n", time.Now().UTC().Format(time.RFC1123Z))
 	fmt.Fprintf(&message, "Message-ID: %s\r\n", messageID)
 	fmt.Fprintf(&message, "Subject: %s\r\n", subjectHeader)
-	fmt.Fprint(&message, "MIME-Version: 1.0\r\n"+
-		"Content-Type: text/html; charset=UTF-8\r\n"+
-		"Content-Transfer-Encoding: quoted-printable\r\n\r\n")
+	alternatives := multipart.NewWriter(&message)
+	contentType := mime.FormatMediaType("multipart/alternative", map[string]string{"boundary": alternatives.Boundary()})
+	fmt.Fprintf(&message, "MIME-Version: 1.0\r\nContent-Type: %s\r\n\r\n", contentType)
 
-	bodyWriter := quotedprintable.NewWriter(&message)
-	if _, err := bodyWriter.Write([]byte(body)); err != nil {
-		return smtpMessage{}, fmt.Errorf("encode email body: %w", err)
+	plain := emailPlainText(body)
+	if plain == "" {
+		plain = strings.TrimSpace(sanitizeEmailHeader(subject))
 	}
-	if err := bodyWriter.Close(); err != nil {
-		return smtpMessage{}, fmt.Errorf("close email body encoder: %w", err)
+	if err := writeEmailPart(alternatives, "text/plain", plain); err != nil {
+		return smtpMessage{}, fmt.Errorf("write plain text email part: %w", err)
+	}
+	if err := writeEmailPart(alternatives, "text/html", body); err != nil {
+		return smtpMessage{}, fmt.Errorf("write HTML email part: %w", err)
+	}
+	if err := alternatives.Close(); err != nil {
+		return smtpMessage{}, fmt.Errorf("close email alternatives: %w", err)
 	}
 
 	return smtpMessage{
@@ -74,6 +83,21 @@ func buildSMTPMessage(config *SMTPConfig, to, subject, body string) (smtpMessage
 		envelopeTo:   recipientAddress.Address,
 		data:         message.Bytes(),
 	}, nil
+}
+
+func writeEmailPart(writer *multipart.Writer, mediaType, content string) error {
+	header := textproto.MIMEHeader{}
+	header.Set("Content-Type", mime.FormatMediaType(mediaType, map[string]string{"charset": "UTF-8"}))
+	header.Set("Content-Transfer-Encoding", "quoted-printable")
+	part, err := writer.CreatePart(header)
+	if err != nil {
+		return err
+	}
+	encoder := quotedprintable.NewWriter(part)
+	if _, err := io.WriteString(encoder, content); err != nil {
+		return err
+	}
+	return encoder.Close()
 }
 
 func parseSMTPAddress(value, field string) (*mail.Address, error) {
