@@ -50,19 +50,22 @@ func TestTransportCooldownForPoolModeTCPDialRefusal(t *testing.T) {
 		Err: &net.OpError{Op: "dial", Net: "tcp", Err: syscall.ECONNREFUSED},
 	}
 	tests := []struct {
-		name     string
-		err      error
-		poolMode bool
-		proxied  bool
-		cooldown bool
+		name           string
+		err            error
+		poolMode       bool
+		proxied        bool
+		cooldown       bool
+		openAICooldown bool
+		scope          GatewayFailureScope
 	}{
-		{name: "pool dial refused", err: refused, poolMode: true},
-		{name: "ordinary dial refused", err: refused, cooldown: true},
+		{name: "pool dial refused", err: refused, poolMode: true, scope: GatewayFailureScopeProvider},
+		{name: "ordinary dial refused", err: refused, cooldown: true, openAICooldown: true},
 		{
-			name:     "pool proxy authentication failed",
-			err:      errors.New("socks connect tcp: username/password authentication failed"),
-			poolMode: true,
-			cooldown: true,
+			name:           "pool proxy authentication failed",
+			err:            errors.New("socks connect tcp: username/password authentication failed"),
+			poolMode:       true,
+			cooldown:       true,
+			openAICooldown: true,
 		},
 		{
 			name:     "pool proxy connection refused",
@@ -96,14 +99,16 @@ func TestTransportCooldownForPoolModeTCPDialRefusal(t *testing.T) {
 				repo := &transportTempUnschedRepoStub{}
 				c := newTransportErrorTestGin(t)
 				ctx := context.Background()
+				wantCooldown := test.cooldown
 
 				var err error
 				switch platform {
 				case PlatformOpenAI:
+					wantCooldown = test.openAICooldown
 					svc := &OpenAIGatewayService{accountRepo: repo}
 					err = svc.handleOpenAIUpstreamTransportError(ctx, c, account, test.err, false)
-					require.Equal(t, test.cooldown, svc.isOpenAIAccountRuntimeBlocked(account))
-					if !test.cooldown {
+					require.Equal(t, wantCooldown, svc.isOpenAIAccountRuntimeBlocked(account))
+					if test.scope == GatewayFailureScopeProvider {
 						_, _, eligible := classifyOpenAIAPIKeyHealthFailure(err)
 						require.False(t, eligible)
 					}
@@ -121,11 +126,11 @@ func TestTransportCooldownForPoolModeTCPDialRefusal(t *testing.T) {
 				require.True(t, failover.ShouldRetryNextAccount())
 				require.False(t, failover.RetryableOnSameAccount)
 				require.False(t, c.Writer.Written())
-				if test.cooldown {
+				require.Equal(t, test.scope, failover.Scope)
+				if wantCooldown {
 					require.Equal(t, 1, repo.calls)
 				} else {
 					require.Zero(t, repo.calls)
-					require.Equal(t, GatewayFailureScopeProvider, failover.Scope)
 				}
 			})
 		}
