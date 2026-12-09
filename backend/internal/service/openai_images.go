@@ -648,8 +648,12 @@ func validateOpenAIImagesModel(model string) error {
 // drives native Responses tool conversion, pricing and rate-limit policy.
 func isGeminiCompatibleImageModel(model string) bool {
 	model = strings.ToLower(strings.TrimSpace(model))
-	return strings.HasPrefix(model, "gemini-") &&
-		(strings.HasSuffix(model, "-image") || strings.Contains(model, "-image-"))
+	return (strings.HasPrefix(model, "gemini-") &&
+		(strings.HasSuffix(model, "-image") || strings.Contains(model, "-image-"))) ||
+		model == "nano-banana" ||
+		strings.HasPrefix(model, "nano-banana-") ||
+		model == "gemini-nano-banana" ||
+		strings.HasPrefix(model, "gemini-nano-banana-")
 }
 
 func validateCompatibleImagesModel(model string) error {

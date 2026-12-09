@@ -115,7 +115,8 @@ func geminiPartIsImage(part gjson.Result) bool {
 		if !mimeType.Exists() {
 			mimeType = image.Get("mime_type")
 		}
-		if !isGeminiInlineImageMIMEType(strings.ToLower(strings.TrimSpace(mimeType.String()))) {
+		mime := strings.ToLower(strings.TrimSpace(mimeType.String()))
+		if !isGeminiInlineImageMIMEType(mime) && mime != "image/svg+xml" {
 			continue
 		}
 		data := image.Get("data")

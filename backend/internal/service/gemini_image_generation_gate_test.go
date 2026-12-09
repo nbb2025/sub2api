@@ -27,7 +27,7 @@ func TestIsGeminiImageGenerationIntent(t *testing.T) {
 		{name: "image generation experimental", models: []string{"gemini-2.0-flash-exp-image-generation"}, want: true},
 		{name: "imageless suffix", models: []string{"gemini-3-pro-imageless"}, want: false},
 		{name: "image without gemini prefix", models: []string{"unknown-image", "my-image-chat"}, want: false},
-		{name: "banana alias without resolved image model", models: []string{"nano-banana-2"}, want: false},
+		{name: "banana alias without resolved image model", models: []string{"nano-banana-2"}, want: true},
 		{name: "any resolved name", models: []string{"my-alias", "gemini-2.5-flash-image"}, want: true},
 		{name: "text model", models: []string{"gemini-3.7-flash", "gemini-3.1-pro-preview"}, want: false},
 		{name: "empty", models: []string{"", "  "}, want: false},
@@ -69,6 +69,38 @@ func TestGeminiImageGenerationDenied_GroupScope(t *testing.T) {
 			require.Equal(t, tc.want, GeminiImageGenerationDenied(tc.group, nil, "gemini-3-pro-image"))
 		})
 	}
+}
+
+func TestGeminiImageModelAliases(t *testing.T) {
+	models := []string{
+		"nano-banana",
+		"nano-banana-2",
+		"nano-banana-2-lite",
+		"nano-banana-2.1",
+		"nano-banana-3",
+		"nano-banana-3-preview",
+		"nano-banana-pro",
+		"gemini-nano-banana",
+		"gemini-nano-banana-3",
+		"gemini-image-2",
+		"gemini-image-2-preview",
+		"gemini-3.0-pro-image",
+		"gemini-3.0-pro-image-preview",
+	}
+	group := imageDisabledGroup()
+	for _, model := range models {
+		t.Run(model, func(t *testing.T) {
+			require.True(t, isImageGenerationModel(model))
+			require.Equal(t, 1, resolveGeminiImageCount(nil, model, ""))
+			require.True(t, isGeminiCompatibleImageModel(model))
+			require.NoError(t, validateCompatibleImagesModel(model))
+			require.True(t, GeminiImageGenerationDenied(group, nil, model))
+		})
+	}
+
+	const nativeModel = "  MODELS/NANO-BANANA-3  "
+	require.True(t, isImageGenerationModel(nativeModel))
+	require.True(t, GeminiImageGenerationDenied(group, nil, nativeModel))
 }
 
 func withGeminiImageGateAPIKey(c *gin.Context, group *Group) {

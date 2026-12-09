@@ -44,6 +44,12 @@ func TestCountGeminiImageOutputs(t *testing.T) {
 			want:    1,
 		},
 		{
+			name: "SVG-only inline images",
+			payload: geminiImageResponse(`{"inlineData":{"mimeType":"image/svg+xml","data":"PHN2Zy8+"}},` +
+				`{"inline_data":{"mime_type":" IMAGE/SVG+XML ","data":"PHN2Zy8+"}}`),
+			want: 2,
+		},
+		{
 			// 官方 SDK 与部分中转把字段回成 snake_case。
 			name:    "snake_case inline_data",
 			payload: geminiImageResponse(`{"inline_data":{"mime_type":"image/png","data":"` + geminiTestPNG + `"}}`),
