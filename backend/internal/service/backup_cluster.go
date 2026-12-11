@@ -51,14 +51,17 @@ func (s *BackupService) acquireBackupOperation(ctx context.Context, restore bool
 		}
 		release, ok, err := tryAcquireDBAdvisoryLockWithError(ctx, guard, hashAdvisoryLockID("backup:operation"))
 		if err != nil || !ok {
-			guard.Close()
+			_ = guard.Close()
 			if err != nil {
 				return nil, err
 			}
 			// The peer may be doing either operation.
 			return nil, ErrBackupOperationInProgress
 		}
-		unlock = func() { release(); guard.Close() }
+		unlock = func() {
+			release()
+			_ = guard.Close()
+		}
 	}
 	s.restoring, s.backingUp = restore, !restore
 	return func() {

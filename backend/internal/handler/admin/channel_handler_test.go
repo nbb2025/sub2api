@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -640,6 +641,7 @@ func setupModelDefaultPricingRouter() *gin.Engine {
 	router := gin.New()
 	h := &ChannelHandler{billingService: service.NewBillingService(nil, nil)}
 	router.GET("/channels/model-pricing", h.GetModelDefaultPricing)
+	router.POST("/channels/model-pricing/batch", h.BatchModelPricing)
 	return router
 }
 
@@ -682,4 +684,35 @@ func TestGetModelDefaultPricing_OmitsUnsupportedCache1hPrice(t *testing.T) {
 	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &body))
 	require.True(t, body.Data.Found)
 	require.Nil(t, body.Data.CacheWrite1hPrice)
+}
+
+func TestBatchModelPricingMatchesSingleAndRejectsInvalidLists(t *testing.T) {
+	router := setupModelDefaultPricingRouter()
+	post := func(body string) *httptest.ResponseRecorder {
+		w := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodPost, "/channels/model-pricing/batch", strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		router.ServeHTTP(w, req)
+		return w
+	}
+	for _, body := range []string{`{"models":[]}`, `{"models":["   "]}`, `{"models":["` + strings.Repeat("x", 513) + `"]}`, `{"models":[` + strings.Repeat(`"a",`, 256) + `"b"]}`} {
+		require.Equal(t, 400, post(body).Code)
+	}
+	batch := post(`{"models":["claude-fable-5-1","unknown-fixture-987","claude-fable-5-1"]}`)
+	require.Equal(t, 200, batch.Code)
+	require.Equal(t, "no-store", batch.Header().Get("Cache-Control"))
+	var payload struct {
+		Data map[string]json.RawMessage `json:"data"`
+	}
+	require.NoError(t, json.Unmarshal(batch.Body.Bytes(), &payload))
+	require.Len(t, payload.Data, 2)
+	for _, model := range []string{"claude-fable-5-1", "unknown-fixture-987"} {
+		w := httptest.NewRecorder()
+		router.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/channels/model-pricing?model="+model, nil))
+		var single struct {
+			Data json.RawMessage `json:"data"`
+		}
+		require.NoError(t, json.Unmarshal(w.Body.Bytes(), &single))
+		require.JSONEq(t, string(single.Data), string(payload.Data[model]))
+	}
 }
