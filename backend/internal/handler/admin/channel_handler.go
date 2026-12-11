@@ -617,11 +617,14 @@ func (h *ChannelHandler) GetModelDefaultPricing(c *gin.Context) {
 		return
 	}
 
+	response.Success(c, h.defaultPricing(model))
+}
+
+func (h *ChannelHandler) defaultPricing(model string) gin.H {
 	pricing, err := h.billingService.GetModelPricing(model)
 	if err != nil {
 		// 模型不在定价列表中
-		response.Success(c, gin.H{"found": false})
-		return
+		return gin.H{"found": false}
 	}
 	cacheWritePrice := pricing.CacheCreationPricePerToken
 	var cacheWrite1hPrice *float64
@@ -632,7 +635,7 @@ func (h *ChannelHandler) GetModelDefaultPricing(c *gin.Context) {
 		cacheWrite1hPrice = &pricing.CacheCreation1hPrice
 	}
 
-	response.Success(c, gin.H{
+	return gin.H{
 		"found":                        true,
 		"input_price":                  pricing.InputPricePerToken,
 		"output_price":                 pricing.OutputPricePerToken,
@@ -643,7 +646,41 @@ func (h *ChannelHandler) GetModelDefaultPricing(c *gin.Context) {
 		"reasoning_effort_multipliers": pricing.ReasoningEffortMultipliers,
 		"image_input_price":            pricing.ImageInputPricePerToken,
 		"image_output_price":           pricing.ImageOutputPricePerToken,
-	})
+	}
+}
+
+// CatalogRevision and BatchModelPricing use the existing admin channel ACL.
+func (h *ChannelHandler) CatalogRevision(c *gin.Context) {
+	c.Header("Cache-Control", "no-store")
+	revision, err := h.channelService.CatalogRevision(c.Request.Context())
+	if err != nil {
+		response.InternalError(c, "catalog revision unavailable")
+		return
+	}
+	response.Success(c, revision)
+}
+
+func (h *ChannelHandler) BatchModelPricing(c *gin.Context) {
+	var req struct {
+		Models []string `json:"models" binding:"required,min=1,max=256,dive,required,max=512"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil {
+		response.BadRequest(c, "invalid model list")
+		return
+	}
+	prices := make(map[string]gin.H, len(req.Models))
+	for _, name := range req.Models {
+		model := strings.TrimSpace(name)
+		if model == "" {
+			response.BadRequest(c, "empty model")
+			return
+		}
+		if _, exists := prices[model]; !exists {
+			prices[model] = h.defaultPricing(model)
+		}
+	}
+	c.Header("Cache-Control", "no-store")
+	response.Success(c, prices)
 }
 
 // SyncPricingModels 返回 LiteLLM 定价目录中指定平台的最新模型列表
