@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"fmt"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/oauthflow"
 	"log"
 	"time"
 
@@ -44,7 +45,7 @@ type ClaudeOAuthClient interface {
 
 // OAuthService handles OAuth authentication flows
 type OAuthService struct {
-	sessionStore *oauth.SessionStore
+	sessionStore *oauthflow.Store[oauth.OAuthSession]
 	proxyRepo    ProxyRepository
 	oauthClient  ClaudeOAuthClient
 }
@@ -52,7 +53,7 @@ type OAuthService struct {
 // NewOAuthService creates a new OAuth service
 func NewOAuthService(proxyRepo ProxyRepository, oauthClient ClaudeOAuthClient) *OAuthService {
 	return &OAuthService{
-		sessionStore: oauth.NewSessionStore(),
+		sessionStore: &oauthflow.Store[oauth.OAuthSession]{Memory: oauth.NewSessionStore(), Prefix: "oauth", TTL: oauth.SessionTTL},
 		proxyRepo:    proxyRepo,
 		oauthClient:  oauthClient,
 	}
@@ -112,7 +113,9 @@ func (s *OAuthService) generateAuthURLWithScope(ctx context.Context, scope strin
 		ProxyURL:     proxyURL,
 		CreatedAt:    time.Now(),
 	}
-	s.sessionStore.Set(sessionID, session)
+	if err := s.sessionStore.Save(ctx, sessionID, session); err != nil {
+		return nil, err
+	}
 
 	// Build authorization URL
 	authURL := oauth.BuildAuthorizationURL(state, codeChallenge, scope)
@@ -146,7 +149,10 @@ type TokenInfo struct {
 // ExchangeCode exchanges authorization code for tokens
 func (s *OAuthService) ExchangeCode(ctx context.Context, input *ExchangeCodeInput) (*TokenInfo, error) {
 	// Get session
-	session, ok := s.sessionStore.Get(input.SessionID)
+	session, ok, loadErr := s.sessionStore.Load(ctx, input.SessionID)
+	if loadErr != nil {
+		return nil, loadErr
+	}
 	if !ok {
 		return nil, fmt.Errorf("session not found or expired")
 	}
@@ -170,7 +176,7 @@ func (s *OAuthService) ExchangeCode(ctx context.Context, input *ExchangeCodeInpu
 	}
 
 	// Delete session after successful exchange
-	s.sessionStore.Delete(input.SessionID)
+	s.sessionStore.Remove(ctx, input.SessionID)
 
 	return tokenInfo, nil
 }

@@ -210,6 +210,11 @@ func generateRequestID() string {
 }
 
 func (s *ConcurrencyService) CleanupStaleProcessSlots(ctx context.Context) error {
+	// In a shared deployment a foreign prefix can belong to a live peer.
+	// Normal admission and the Redis TTL reclaim abandoned slots.
+	if os.Getenv("SUB2API_SHARED_REDIS") == "true" {
+		return nil
+	}
 	if s == nil || s.cache == nil {
 		return nil
 	}

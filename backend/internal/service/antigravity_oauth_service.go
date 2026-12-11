@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"fmt"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/oauthflow"
 	"strconv"
 	"strings"
 	"time"
@@ -11,13 +12,13 @@ import (
 )
 
 type AntigravityOAuthService struct {
-	sessionStore *antigravity.SessionStore
+	sessionStore *oauthflow.Store[antigravity.OAuthSession]
 	proxyRepo    ProxyRepository
 }
 
 func NewAntigravityOAuthService(proxyRepo ProxyRepository) *AntigravityOAuthService {
 	return &AntigravityOAuthService{
-		sessionStore: antigravity.NewSessionStore(),
+		sessionStore: &oauthflow.Store[antigravity.OAuthSession]{Memory: antigravity.NewSessionStore(), Prefix: "antigravity", TTL: antigravity.SessionTTL},
 		proxyRepo:    proxyRepo,
 	}
 }
@@ -60,7 +61,9 @@ func (s *AntigravityOAuthService) GenerateAuthURL(ctx context.Context, proxyID *
 		ProxyURL:     proxyURL,
 		CreatedAt:    time.Now(),
 	}
-	s.sessionStore.Set(sessionID, session)
+	if err := s.sessionStore.Save(ctx, sessionID, session); err != nil {
+		return nil, err
+	}
 
 	codeChallenge := antigravity.GenerateCodeChallenge(codeVerifier)
 	authURL := antigravity.BuildAuthorizationURL(state, codeChallenge)
@@ -96,7 +99,10 @@ type AntigravityTokenInfo struct {
 
 // ExchangeCode 用 authorization code 交换 token
 func (s *AntigravityOAuthService) ExchangeCode(ctx context.Context, input *AntigravityExchangeCodeInput) (*AntigravityTokenInfo, error) {
-	session, ok := s.sessionStore.Get(input.SessionID)
+	session, ok, loadErr := s.sessionStore.Load(ctx, input.SessionID)
+	if loadErr != nil {
+		return nil, loadErr
+	}
 	if !ok {
 		return nil, fmt.Errorf("session 不存在或已过期")
 	}
@@ -126,7 +132,7 @@ func (s *AntigravityOAuthService) ExchangeCode(ctx context.Context, input *Antig
 	}
 
 	// 删除 session
-	s.sessionStore.Delete(input.SessionID)
+	s.sessionStore.Remove(ctx, input.SessionID)
 
 	// 计算过期时间（减去 5 分钟安全窗口）
 	expiresAt := time.Now().Unix() + tokenResp.ExpiresIn - int64(antigravityOAuthExpirySkew/time.Second)

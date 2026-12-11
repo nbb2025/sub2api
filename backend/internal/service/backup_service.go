@@ -49,13 +49,14 @@ const (
 )
 
 var (
-	ErrBackupS3NotConfigured  = infraerrors.BadRequest("BACKUP_S3_NOT_CONFIGURED", "backup S3 storage is not configured")
-	ErrBackupNotFound         = infraerrors.NotFound("BACKUP_NOT_FOUND", "backup record not found")
-	ErrBackupInProgress       = infraerrors.Conflict("BACKUP_IN_PROGRESS", "a backup is already in progress")
-	ErrRestoreInProgress      = infraerrors.Conflict("RESTORE_IN_PROGRESS", "a restore is already in progress")
-	ErrBackupRecordsCorrupt   = infraerrors.InternalServer("BACKUP_RECORDS_CORRUPT", "backup records data is corrupted")
-	ErrBackupS3ConfigCorrupt  = infraerrors.InternalServer("BACKUP_S3_CONFIG_CORRUPT", "backup S3 config data is corrupted")
-	ErrBackupArchiveProtected = infraerrors.Conflict("BACKUP_ARCHIVE_PROTECTED", "explicit confirmation is required to delete an archived backup")
+	ErrBackupS3NotConfigured     = infraerrors.BadRequest("BACKUP_S3_NOT_CONFIGURED", "backup S3 storage is not configured")
+	ErrBackupNotFound            = infraerrors.NotFound("BACKUP_NOT_FOUND", "backup record not found")
+	ErrBackupInProgress          = infraerrors.Conflict("BACKUP_IN_PROGRESS", "a backup is already in progress")
+	ErrBackupOperationInProgress = infraerrors.Conflict("BACKUP_OPERATION_IN_PROGRESS", "another node is backing up or restoring this database")
+	ErrRestoreInProgress         = infraerrors.Conflict("RESTORE_IN_PROGRESS", "a restore is already in progress")
+	ErrBackupRecordsCorrupt      = infraerrors.InternalServer("BACKUP_RECORDS_CORRUPT", "backup records data is corrupted")
+	ErrBackupS3ConfigCorrupt     = infraerrors.InternalServer("BACKUP_S3_CONFIG_CORRUPT", "backup S3 config data is corrupted")
+	ErrBackupArchiveProtected    = infraerrors.Conflict("BACKUP_ARCHIVE_PROTECTED", "explicit confirmation is required to delete an archived backup")
 
 	// ErrSecretEncryptionKeyNotConfigured is returned when an S3 SecretAccessKey
 	// would be encrypted with an auto-generated (ephemeral) key. That key is
@@ -179,6 +180,7 @@ type BackupService struct {
 	cronMu      sync.Mutex
 	cronSched   *cron.Cron
 	cronEntryID cron.EntryID
+	shared      bool
 
 	// lockCache/db elect a single leader for the scheduled backup across
 	// instances; instanceID identifies this process as the lock owner. Injected
@@ -214,6 +216,7 @@ func NewBackupService(
 		bgCancel:                bgCancel,
 		partSizeBytes:           defaultBackupPartSizeBytes,
 		instanceID:              uuid.NewString(),
+		shared:                  os.Getenv("SUB2API_SHARED_REDIS") == "true",
 	}
 }
 
@@ -234,10 +237,19 @@ func (s *BackupService) Start() {
 	// A recently interrupted job may still belong to a live peer. Revisit it
 	// after the maximum execution window rather than deleting it at startup.
 	_, _ = s.cronSched.AddFunc("@every 5m", s.recoverStaleRecords)
+	if s.shared {
+		// Read the current schedule from the shared database at each cron minute.
+		// A schedule edited on one node must take effect on every node.
+		_, _ = s.cronSched.AddFunc("* * * * *", s.runScheduledBackup)
+	}
 	s.cronSched.Start()
 
 	// 清理重启后孤立的 running 记录
 	s.recoverStaleRecords()
+
+	if s.shared {
+		return
+	}
 
 	// 加载已有的定时配置
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -496,6 +508,10 @@ func (s *BackupService) UpdateSchedule(ctx context.Context, cfg BackupScheduleCo
 		return nil, fmt.Errorf("save schedule config: %w", err)
 	}
 
+	if s.shared {
+		return &cfg, nil
+	}
+
 	// 应用或停止定时任务
 	if cfg.Enabled {
 		if err := s.applyCronSchedule(&cfg); err != nil {
@@ -544,28 +560,34 @@ func (s *BackupService) removeCronSchedule() {
 }
 
 func (s *BackupService) runScheduledBackup() {
+	tick := time.Now().Truncate(time.Minute)
 	s.wg.Add(1)
 	defer s.wg.Done()
 
 	ctx, cancel := context.WithTimeout(s.bgCtx, 30*time.Minute)
 	defer cancel()
 
-	// 多实例保护: 集群部署时只让 leader 执行定时备份, 避免每个实例各自对同一个
-	// 数据库跑一次全量 dump、上传时峰值内存翻倍、以及多份同名对象互相覆盖。
-	// 手动触发的备份 (CreateBackup/StartBackup) 不受此限, 运维仍可随时在任一节点强制备份。
-	release, ok := tryAcquireSingletonLeaderLock(ctx, s.lockCache, s.db, backupScheduledLeaderLockKey, s.instanceID, backupScheduledLeaderLockTTL)
-	if !ok {
-		logger.LegacyPrintf("service.backup", "[Backup] 定时备份跳过: 本实例非 leader")
-		return
-	}
-	defer release()
-
-	// 读取定时备份配置中的过期天数
 	schedule, err := s.GetSchedule(ctx)
 	if err != nil {
 		logger.LegacyPrintf("service.backup", "[Backup] 加载备份配置失败: %v", err)
 		return
 	}
+	if s.shared {
+		claimed, err := s.claimScheduledMinute(ctx, schedule, tick)
+		if err != nil {
+			logger.LegacyPrintf("service.backup", "[Backup] schedule claim: %v", err)
+		}
+		if !claimed || err != nil {
+			return
+		}
+	} else {
+		release, ok := tryAcquireSingletonLeaderLock(ctx, s.lockCache, s.db, backupScheduledLeaderLockKey, s.instanceID, backupScheduledLeaderLockTTL)
+		if !ok {
+			return
+		}
+		defer release()
+	}
+
 	expireDays := 14 // 默认14天过期
 	if schedule != nil {
 		expireDays = schedule.RetainDays
@@ -605,18 +627,11 @@ func (s *BackupService) createBackup(ctx context.Context, triggeredBy string, ex
 		return nil, infraerrors.ServiceUnavailable("SERVER_SHUTTING_DOWN", "server is shutting down")
 	}
 
-	s.opMu.Lock()
-	if s.backingUp {
-		s.opMu.Unlock()
-		return nil, ErrBackupInProgress
+	release, err := s.acquireBackupOperation(ctx, false)
+	if err != nil {
+		return nil, err
 	}
-	s.backingUp = true
-	s.opMu.Unlock()
-	defer func() {
-		s.opMu.Lock()
-		s.backingUp = false
-		s.opMu.Unlock()
-	}()
+	defer release()
 
 	s3Cfg, err := s.loadS3Config(ctx)
 	if err != nil {
@@ -688,21 +703,16 @@ func (s *BackupService) StartBackup(ctx context.Context, triggeredBy string, exp
 		return nil, infraerrors.ServiceUnavailable("SERVER_SHUTTING_DOWN", "server is shutting down")
 	}
 
-	s.opMu.Lock()
-	if s.backingUp {
-		s.opMu.Unlock()
-		return nil, ErrBackupInProgress
+	release, err := s.acquireBackupOperation(ctx, false)
+	if err != nil {
+		return nil, err
 	}
-	s.backingUp = true
-	s.opMu.Unlock()
 
 	// 初始化阶段出错时自动重置标志
 	launched := false
 	defer func() {
 		if !launched {
-			s.opMu.Lock()
-			s.backingUp = false
-			s.opMu.Unlock()
+			release()
 		}
 	}()
 
@@ -753,11 +763,7 @@ func (s *BackupService) StartBackup(ctx context.Context, triggeredBy string, exp
 	s.wg.Add(1)
 	go func() {
 		defer s.wg.Done()
-		defer func() {
-			s.opMu.Lock()
-			s.backingUp = false
-			s.opMu.Unlock()
-		}()
+		defer release()
 		defer func() {
 			if r := recover(); r != nil {
 				logger.LegacyPrintf("service.backup", "[Backup] panic recovered: %v", r)
@@ -919,18 +925,11 @@ func (s *BackupService) buildBackupPartKey(root string, index int) string {
 
 // RestoreBackup 从 S3 下载备份并流式恢复到数据库
 func (s *BackupService) RestoreBackup(ctx context.Context, backupID string) error {
-	s.opMu.Lock()
-	if s.restoring {
-		s.opMu.Unlock()
-		return ErrRestoreInProgress
+	release, err := s.acquireBackupOperation(ctx, true)
+	if err != nil {
+		return err
 	}
-	s.restoring = true
-	s.opMu.Unlock()
-	defer func() {
-		s.opMu.Lock()
-		s.restoring = false
-		s.opMu.Unlock()
-	}()
+	defer release()
 
 	record, err := s.GetBackupRecord(ctx, backupID)
 	if err != nil {
@@ -986,21 +985,16 @@ func (s *BackupService) StartRestore(ctx context.Context, backupID string) (*Bac
 		return nil, infraerrors.ServiceUnavailable("SERVER_SHUTTING_DOWN", "server is shutting down")
 	}
 
-	s.opMu.Lock()
-	if s.restoring {
-		s.opMu.Unlock()
-		return nil, ErrRestoreInProgress
+	release, err := s.acquireBackupOperation(ctx, true)
+	if err != nil {
+		return nil, err
 	}
-	s.restoring = true
-	s.opMu.Unlock()
 
 	// 初始化阶段出错时自动重置标志
 	launched := false
 	defer func() {
 		if !launched {
-			s.opMu.Lock()
-			s.restoring = false
-			s.opMu.Unlock()
+			release()
 		}
 	}()
 
@@ -1034,11 +1028,7 @@ func (s *BackupService) StartRestore(ctx context.Context, backupID string) (*Bac
 	s.wg.Add(1)
 	go func() {
 		defer s.wg.Done()
-		defer func() {
-			s.opMu.Lock()
-			s.restoring = false
-			s.opMu.Unlock()
-		}()
+		defer release()
 		defer func() {
 			if r := recover(); r != nil {
 				logger.LegacyPrintf("service.backup", "[Backup] restore panic recovered: %v", r)
@@ -1343,7 +1333,7 @@ func (s *BackupService) getOrCreateStore(ctx context.Context, cfg *BackupS3Confi
 	s.storeMu.Lock()
 	defer s.storeMu.Unlock()
 
-	if s.store != nil && s.s3Cfg != nil {
+	if s.store != nil && s.s3Cfg != nil && cfg != nil && *s.s3Cfg == *cfg {
 		return s.store, nil
 	}
 
@@ -1356,7 +1346,8 @@ func (s *BackupService) getOrCreateStore(ctx context.Context, cfg *BackupS3Confi
 		return nil, err
 	}
 	s.store = store
-	s.s3Cfg = cfg
+	snapshot := *cfg
+	s.s3Cfg = &snapshot
 	return store, nil
 }
 
