@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"database/sql"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/geminicli"
 	"os"
 	"time"
 
@@ -116,8 +117,10 @@ func ProvideOpenAIOAuthService(
 	proxyRepo ProxyRepository,
 	oauthClient OpenAIOAuthClient,
 	privacyClientFactory PrivacyClientFactory,
+	rdb *redis.Client,
 ) *OpenAIOAuthService {
 	svc := NewOpenAIOAuthService(proxyRepo, oauthClient)
+	svc.sessionStore.Client = sharedOAuthRedis(rdb)
 	svc.SetPrivacyClientFactory(privacyClientFactory)
 	return svc
 }
@@ -896,17 +899,17 @@ var ProviderSet = wire.NewSet(
 	ProvideBatchImageCleanupService,
 	ProvideBatchImageWorkerRuntime,
 	wire.Bind(new(AccountRuntimeBlocker), new(*OpenAIGatewayService)),
-	NewOAuthService,
+	ProvideOAuthService,
 	ProvideClaudeResetCreditService,
 	ProvideOpenAIOAuthService,
 	ProvideGrokOAuthService,
 	wire.Bind(new(GrokOAuthTokenService), new(*GrokOAuthService)),
-	NewGeminiOAuthService,
+	ProvideGeminiOAuthService,
 	ProvideGeminiCachedContentService,
 	NewGeminiQuotaService,
 	NewCompositeTokenCacheInvalidator,
 	wire.Bind(new(TokenCacheInvalidator), new(*CompositeTokenCacheInvalidator)),
-	NewAntigravityOAuthService,
+	ProvideAntigravityOAuthService,
 	ProvideOAuthRefreshAPI,
 	ProvideGeminiTokenProvider,
 	NewGeminiMessagesCompatService,
@@ -1103,4 +1106,33 @@ func ProvideClaudeResetCreditService(accounts AccountRepository, tokens *ClaudeT
 	s := NewClaudeResetCreditService(accounts, tokens, proxies, settings)
 	s.ConfigureRedemption(idem, locks)
 	return s
+}
+
+func ProvideOAuthService(proxyRepo ProxyRepository, oauthClient ClaudeOAuthClient, rdb *redis.Client) *OAuthService {
+	svc := NewOAuthService(proxyRepo, oauthClient)
+	svc.sessionStore.Client = sharedOAuthRedis(rdb)
+	return svc
+}
+
+func ProvideGeminiOAuthService(proxyRepo ProxyRepository,
+	oauthClient GeminiOAuthClient,
+	codeAssist GeminiCliCodeAssistClient,
+	driveClient geminicli.DriveClient,
+	cfg *config.Config, rdb *redis.Client) *GeminiOAuthService {
+	svc := NewGeminiOAuthService(proxyRepo, oauthClient, codeAssist, driveClient, cfg)
+	svc.sessionStore.Client = sharedOAuthRedis(rdb)
+	return svc
+}
+
+func ProvideAntigravityOAuthService(proxyRepo ProxyRepository, rdb *redis.Client) *AntigravityOAuthService {
+	svc := NewAntigravityOAuthService(proxyRepo)
+	svc.sessionStore.Client = sharedOAuthRedis(rdb)
+	return svc
+}
+
+func sharedOAuthRedis(rdb *redis.Client) *redis.Client {
+	if os.Getenv("SUB2API_SHARED_REDIS") == "true" {
+		return rdb
+	}
+	return nil
 }

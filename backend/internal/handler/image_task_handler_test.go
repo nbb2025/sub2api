@@ -156,12 +156,13 @@ func TestAsyncImageHandlerTaskUsesOwnBodyReservation(t *testing.T) {
 		TaskID string `json:"task_id"`
 	}
 	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &accepted))
+	require.EqualValues(t, 1, h.ActiveWorkers())
 	close(submitted) // Submit and its ingress release have completed.
 
 	owner := service.ImageTaskOwner{UserID: 7, APIKeyID: 9}
 	require.Eventually(t, func() bool {
 		got, err := tasks.Get(context.Background(), owner, accepted.TaskID)
-		return err == nil && got.Status != service.ImageTaskStatusProcessing
+		return err == nil && got.Status != service.ImageTaskStatusProcessing && h.ActiveWorkers() == 0
 	}, time.Second, 10*time.Millisecond)
 	got, err := tasks.Get(context.Background(), owner, accepted.TaskID)
 	require.NoError(t, err)

@@ -420,3 +420,28 @@ func TestGrokMediaVideoCompletionStillClaimsBillingOnce(t *testing.T) {
 	}
 	require.Len(t, bindings.billed, 1)
 }
+
+// Holding the last image slot must not turn a video submission into an image 429.
+func TestGrokVideoDoesNotConsumeImageGenerationSlot(t *testing.T) {
+	h, slots, _, upstream := newGrokMediaSlotHandler(t, false, false)
+	h.cfg.Gateway.ImageConcurrency = config.ImageConcurrencyConfig{Enabled: true, MaxConcurrentRequests: 1}
+	imageContext, _ := grokMediaSlotContext(t.Context(), true)
+	release, acquired := h.acquireImageGenerationSlot(imageContext, false)
+	require.True(t, acquired)
+	defer release()
+
+	secondImage, imageResponse := grokMediaSlotContext(t.Context(), true)
+	secondImage.Request = httptest.NewRequest(http.MethodPost, "/v1/images/generations", strings.NewReader(`{"model":"grok-imagine-image","prompt":"test"}`))
+	secondImage.Request.Header.Set("Content-Type", "application/json")
+	h.GrokImages(secondImage)
+	require.Equal(t, http.StatusTooManyRequests, imageResponse.Code)
+	require.Contains(t, imageResponse.Body.String(), "Image generation concurrency limit exceeded")
+	require.Zero(t, upstream.calls)
+
+	video, videoResponse := grokMediaSlotContext(t.Context(), true)
+	h.GrokVideoGeneration(video)
+	require.Equal(t, http.StatusOK, videoResponse.Code, videoResponse.Body.String())
+	require.Equal(t, 1, upstream.calls)
+	require.Equal(t, 1, slots.userAcquired)
+	require.Equal(t, 1, slots.acquired)
+}

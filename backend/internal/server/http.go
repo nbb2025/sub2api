@@ -3,9 +3,12 @@ package server
 
 import (
 	"context"
+	"database/sql"
 	"log"
 	"log/slog"
 	"net/http"
+	"os"
+	"sync/atomic"
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
@@ -43,6 +46,8 @@ func ProvideRouter(
 	settingService *service.SettingService,
 	compositeResolver *service.CompositeRouteResolver,
 	redisClient *redis.Client,
+	db *sql.DB,
+	usagePool *service.UsageRecordWorkerPool,
 ) *gin.Engine {
 	if cfg.Server.Mode == "release" {
 		gin.SetMode(gin.ReleaseMode)
@@ -50,6 +55,33 @@ func ProvideRouter(
 
 	r := gin.New()
 	r.Use(middleware2.Recovery())
+	if os.Getenv("RELEASE_WORK_STATUS") == "1" {
+		var inflight atomic.Int64
+		r.Use(func(c *gin.Context) {
+			if c.Request.Method == http.MethodGet && c.Request.URL.Path == "/_release/status" {
+				stats := usagePool.Stats()
+				c.AbortWithStatusJSON(http.StatusOK, gin.H{"http": inflight.Load(), "async": handlers.AsyncImage.ActiveWorkers(), "usage_waiting": stats.WaitingTasks, "usage_running": stats.RunningWorkers, "usage_dropped": stats.DroppedTasks})
+				return
+			}
+			if c.Request.Method == http.MethodGet && c.Request.URL.Path == "/_release/work" {
+				c.String(http.StatusOK, "%d", inflight.Load()+handlers.AsyncImage.ActiveWorkers())
+				c.Abort()
+				return
+			}
+			inflight.Add(1)
+			defer inflight.Add(-1)
+			c.Next()
+		})
+	}
+	r.GET("/readyz", func(c *gin.Context) {
+		ctx, cancel := context.WithTimeout(c.Request.Context(), 2*time.Second)
+		defer cancel()
+		if db.PingContext(ctx) != nil || redisClient.Ping(ctx).Err() != nil {
+			c.Status(http.StatusServiceUnavailable)
+			return
+		}
+		c.Status(http.StatusOK)
+	})
 	configureTrustedProxies(r, cfg.Server)
 
 	// Wire up websearch Manager builder so it initializes on startup and rebuilds on config save.

@@ -82,6 +82,8 @@ services:
       # =======================================================================
       # JWT Configuration
       # =======================================================================
+      - SUB2API_SHARED_REDIS=${SUB2API_SHARED_REDIS:-false}
+      - TOTP_ENCRYPTION_KEY=${TOTP_ENCRYPTION_KEY:-}
       - JWT_SECRET=${JWT_SECRET:-}
       - JWT_EXPIRE_HOUR=${JWT_EXPIRE_HOUR:-24}
 
