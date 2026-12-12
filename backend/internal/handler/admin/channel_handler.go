@@ -635,7 +635,7 @@ func (h *ChannelHandler) defaultPricing(model string) gin.H {
 		cacheWrite1hPrice = &pricing.CacheCreation1hPrice
 	}
 
-	return gin.H{
+	result := gin.H{
 		"found":                        true,
 		"input_price":                  pricing.InputPricePerToken,
 		"output_price":                 pricing.OutputPricePerToken,
@@ -647,6 +647,17 @@ func (h *ChannelHandler) defaultPricing(model string) gin.H {
 		"image_input_price":            pricing.ImageInputPricePerToken,
 		"image_output_price":           pricing.ImageOutputPricePerToken,
 	}
+	// Expose the same default ladder to single and batch catalog consumers.
+	// Explicit channel intervals replace this rule, they never stack with it.
+	if pricing.LongContextInputThreshold > 0 && (pricing.LongContextInputMultiplier > 1 || pricing.LongContextOutputMultiplier > 1) {
+		result["long_context"] = gin.H{
+			"threshold":         pricing.LongContextInputThreshold,
+			"inclusive":         pricing.LongContextThresholdInclusive,
+			"input_multiplier":  pricing.LongContextInputMultiplier,
+			"output_multiplier": pricing.LongContextOutputMultiplier,
+		}
+	}
+	return result
 }
 
 // CatalogRevision and BatchModelPricing use the existing admin channel ACL.

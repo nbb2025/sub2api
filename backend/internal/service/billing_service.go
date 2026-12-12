@@ -1988,6 +1988,16 @@ func (s *BillingService) calculateTokenCost(resolved *ResolvedPricing, input Cos
 	applyLongCtx := len(resolved.Intervals) == 0 && contextTierPricingEnabled && !input.DisableModelLongContextPricing
 
 	breakdown := s.computeTokenBreakdown(pricing, input.Tokens, input.RateMultiplier, input.ServiceTier, applyLongCtx)
+	// 渠道区间已在上游选档，不走内置阶梯。只在选档变化且同一请求比首档更贵时标记，
+	// 比较用的首档不参与扣费。未显式配置首档时，1 token 自然回退到基础价格。
+	if len(resolved.Intervals) > 0 && pricingContext > 1 && breakdown.ActualCost > 0 &&
+		FindMatchingInterval(resolved.Intervals, pricingContext) != FindMatchingInterval(resolved.Intervals, 1) {
+		if first := input.Resolver.GetIntervalPricing(resolved, 1); first != nil {
+			first = s.applyModelSpecificPricingPolicyEx(input.Model, first, false, pricingAt)
+			baseline := s.computeTokenBreakdown(first, input.Tokens, input.RateMultiplier, input.ServiceTier, false)
+			breakdown.LongContextBillingApplied = breakdown.ActualCost > baseline.ActualCost
+		}
+	}
 	applyCostBreakdownMultiplier(breakdown, resolvedChannelTimeMultiplier(resolved, input.PricingAt))
 	applyCostBreakdownMultiplier(breakdown, reasoningEffortBillingMultiplier(input.ReasoningEffort, pricing.ReasoningEffortMultipliers))
 	return breakdown, nil

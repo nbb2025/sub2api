@@ -668,6 +668,20 @@ func TestGetModelDefaultPricing_ReturnsFable51CacheTTLs(t *testing.T) {
 	require.Empty(t, body.Data.ReasoningEffortMultipliers)
 }
 
+func TestGetModelDefaultPricingLongContext(t *testing.T) {
+	router := setupModelDefaultPricingRouter()
+	w := httptest.NewRecorder()
+	router.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/channels/model-pricing?model=gpt-6.2-astra", nil))
+	require.Equal(t, http.StatusOK, w.Code)
+	var body struct {
+		Data struct {
+			LongContext json.RawMessage `json:"long_context"`
+		} `json:"data"`
+	}
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &body))
+	require.JSONEq(t, `{"threshold":272000,"inclusive":false,"input_multiplier":2,"output_multiplier":1.5}`, string(body.Data.LongContext))
+}
+
 func TestGetModelDefaultPricing_OmitsUnsupportedCache1hPrice(t *testing.T) {
 	router := setupModelDefaultPricingRouter()
 	req := httptest.NewRequest(http.MethodGet, "/channels/model-pricing?model=claude-sonnet-4", nil)

@@ -105,6 +105,71 @@ func TestCalculateTokenCostForRequest_ChannelIntervalsOverrideCatalogLadder(t *t
 	require.False(t, got.LongContextBillingApplied)
 }
 
+func TestChannelLongContextBillingApplied(t *testing.T) {
+	const model = "gpt-6.3-astra"
+	bs, resolver := newTokenCostTestEnv(t, PlatformOpenAI, []ChannelModelPricing{{
+		Platform: PlatformOpenAI, Models: []string{model}, BillingMode: BillingModeToken,
+		InputPrice: testPtrFloat64(8e-6), OutputPrice: testPtrFloat64(40e-6), CacheReadPrice: testPtrFloat64(0.4e-6),
+		CacheWritePrice: testPtrFloat64(10e-6), CacheWrite12hPrice: testPtrFloat64(20e-6),
+		Intervals: []PricingInterval{{
+			MinTokens: 272000, InputPrice: testPtrFloat64(16e-6),
+			OutputPrice: testPtrFloat64(80e-6), CacheReadPrice: testPtrFloat64(0.8e-6),
+			CacheWritePrice: testPtrFloat64(20e-6), CacheWrite12hPrice: testPtrFloat64(40e-6),
+		}},
+	}}, nil)
+	for _, tc := range []struct {
+		name                         string
+		groupEnabled, accountEnabled bool
+		read                         int
+		chargedHigh                  bool
+	}{
+		{"boundary excludes output", true, true, 270000, false},
+		{"group opt-in", true, false, 270001, true},
+		{"account opt-in", false, true, 270001, true},
+		{"both disabled", false, false, 270001, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			group := &Group{ID: 100, Platform: PlatformOpenAI, LongContextPricingEnabled: tc.groupEnabled}
+			got, err := bs.CalculateCostUnified(CostInput{
+				Ctx: t.Context(), Model: model, GroupID: &group.ID, Group: group,
+				LongContextBillingEnabled: &tc.accountEnabled, Resolver: resolver, RateMultiplier: 0.3,
+				Tokens: UsageTokens{InputTokens: 1900, CacheReadTokens: tc.read, OutputTokens: 1000,
+					CacheCreationTokens: 100, CacheCreation30mTokens: 40, CacheCreation12hTokens: 60},
+			})
+			require.NoError(t, err)
+			wantWrites := 40*10e-6 + 60*20e-6
+			want := 1900*8e-6 + float64(tc.read)*0.4e-6 + 1000*40e-6 + wantWrites
+			if tc.chargedHigh {
+				want *= 2
+				wantWrites *= 2
+			}
+			require.InDelta(t, wantWrites, got.CacheCreationCost, 1e-10)
+			require.InDelta(t, want, got.TotalCost, 1e-10)
+			require.InDelta(t, want*0.3, got.ActualCost, 1e-10)
+			require.Equal(t, tc.chargedHigh, got.LongContextBillingApplied)
+		})
+	}
+}
+
+func TestChannelLongContextBillingDoesNotFlagDiscount(t *testing.T) {
+	const model = "fixture"
+	bs, resolver := newTokenCostTestEnv(t, PlatformOpenAI, []ChannelModelPricing{{
+		Platform: PlatformOpenAI, Models: []string{model}, BillingMode: BillingModeToken,
+		InputPrice: testPtrFloat64(1e-6),
+		Intervals: []PricingInterval{
+			{MinTokens: 0, MaxTokens: new(100), InputPrice: testPtrFloat64(4e-6)},
+			{MinTokens: 100, InputPrice: testPtrFloat64(2e-6)},
+		},
+	}}, nil)
+	group := &Group{ID: 100, Platform: PlatformOpenAI, LongContextPricingEnabled: true}
+	got, err := bs.CalculateTokenCostForRequest(TokenCostRequest{
+		Ctx: t.Context(), Model: model, Group: group, Tokens: UsageTokens{InputTokens: 101}, RateMultiplier: 1, Resolver: resolver,
+	})
+	require.NoError(t, err)
+	require.InDelta(t, 101*2e-6, got.ActualCost, 1e-10)
+	require.False(t, got.LongContextBillingApplied)
+}
+
 // 目录阶梯跟随分组长上下文开关；开启时为整单换档（输入 ×2、输出 ×1.5）。
 func TestCalculateTokenCostForRequest_CatalogLadderFollowsGroupToggle(t *testing.T) {
 	bs, resolver := newTokenCostTestEnv(t, PlatformGemini, nil, geminiLadderCatalogStub(t))
