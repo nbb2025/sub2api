@@ -181,6 +181,62 @@ func TestOpenAIResponsesInputNeverRequestsPreemptiveTruncation(t *testing.T) {
 	require.False(t, openAIResponsesInputMayNeedTruncation(largeOutput))
 }
 
+func TestOpenAIGatewayService_OAuthReplaysNativeVideoAndAudio(t *testing.T) {
+	const body = `{
+		"model":"gpt-6.3-astra","instructions":"Analyze the recording","stream":false,"store":false,
+		"tools":[{"type":"video_read","execution":"client"}],"include":["reasoning.encrypted_content"],
+		"input":[
+			{"type":"message","role":"user","content":[
+				{"type":"input_text","text":"Compare the soundtracks"},
+				{"type":"input_video_reference","execution":"client","video_id":"clip-1"},
+				{"type":"input_audio","audio_url":"data:audio/mpeg;base64,SUQz"}
+			]},
+			{"type":"reasoning","summary":[],"encrypted_content":"opaque"},
+			{"type":"video_metadata_call","execution":"client","id":"vmc_1","call_id":"call_meta","video_id":"clip-1"},
+			{"type":"video_metadata_call_output","execution":"client","call_id":"call_meta",
+			 "output":{"duration_seconds":8.5,"width":640,"height":360,"source_fps":25,"has_audio":true}},
+			{"type":"video_read_call","execution":"client","id":"vrc_2","call_id":"call_read","video_id":"clip-1","status":"completed",
+			 "start_seconds":2.5,"end_seconds":3,"modalities":["frames","audio"],"compression":0.05,
+			 "frames":{"fps":2,"crop":{"x":8,"y":8,"width":512,"height":288},"size":{"width":256,"height":144}}},
+			{"type":"video_read_call_output","execution":"client","call_id":"call_read","status":"completed",
+			 "output":{"frames":[{"timestamp_seconds":2.5,"image_url":"data:image/jpeg;base64,/9j/"}],
+			           "audio":{"start_seconds":2.5,"audio_url":"data:audio/wav;base64,UklGRg=="}}}
+		]
+	}`
+	// A request for another segment may be the only visible output of a turn.
+	nextCall := `{"type":"video_read_call","execution":"client","id":"vrc_3","call_id":"call_next","video_id":"clip-1","status":"completed","start_seconds":4,"end_seconds":5,"modalities":["audio"]}`
+	sse := `data: {"type":"response.completed","response":{"id":"resp_video","status":"completed","output":[` + nextCall + `],"usage":{"input_tokens":20,"output_tokens":5}}}` + "\n\n"
+	for _, passthrough := range []bool{false, true} {
+		t.Run(fmt.Sprintf("passthrough=%t", passthrough), func(t *testing.T) {
+			rec, upstream, _ := runOpenAIOAuthNonStreamRegression(t, passthrough, body, sse)
+			require.JSONEq(t, nextCall, gjson.GetBytes(rec.Body.Bytes(), "output.0").Raw)
+			for _, field := range []string{"tools", "input", "include"} {
+				require.JSONEq(t, gjson.Get(body, field).Raw, gjson.GetBytes(upstream.lastBody, field).Raw, field)
+			}
+		})
+	}
+}
+
+func TestCodexNativeVideoReplayIsIndependentOfFunctionCalls(t *testing.T) {
+	const raw = `[
+		{"type":"video_read_call","id":"vrc_saved","call_id":"call_video","video_id":"clip-1"},
+		{"type":"item_reference","id":"call_video"},
+		{"type":"video_read_call_output","call_id":"call_video","status":"completed","output":"Select a shorter range"}
+	]`
+	var input []any
+	require.NoError(t, json.Unmarshal([]byte(raw), &input))
+	require.True(t, NeedsToolContinuation(map[string]any{"input": input[:1]}))
+	input = append(input, map[string]any{"type": "function_call_output", "call_id": "call_removed", "output": "orphan"})
+	req := map[string]any{"model": "gpt-6.3-astra", "input": input}
+	applyCodexOAuthTransform(req, false, false)
+	filtered, ok := req["input"].([]any)
+	require.True(t, ok)
+	require.True(t, sanitizeOpenAIResponsesOrphanToolOutputs(req, filtered, false))
+	got, err := json.Marshal(req["input"])
+	require.NoError(t, err)
+	require.JSONEq(t, raw, string(got))
+}
+
 func TestOpenAIGatewayService_OAuthDropsOrphanAfterDroppingPreviousResponse(t *testing.T) {
 	body := []byte(`{"model":"gpt-5.5","stream":false,"previous_response_id":"resp_missing","input":[{"type":"function_call_output","call_id":"call_missing","output":"keep this result"}]}`)
 	upstream := &httpUpstreamRecorder{responses: []*http.Response{

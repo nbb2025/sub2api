@@ -1548,6 +1548,10 @@ func filterCodexInput(input []any, preserveReferences bool) []any {
 }
 
 func normalizeCodexFilterCallID(itemType, id string, preserve bool) string {
+	// An item_reference to a video call uses the original opaque call_id.
+	if isCodexNativeVideoItemType(itemType) {
+		return id
+	}
 	if preserve && len(id) <= codexCallIDMaxLength {
 		return id
 	}
@@ -1700,6 +1704,13 @@ func filterCodexInputWithOptions(input []any, opts codexInputFilterOptions) []an
 			continue
 		}
 		typ, _ := m["type"].(string)
+
+		// Client-side video reads replay the exact call and its result, including
+		// separate item and call IDs. Function-call ID repair does not apply.
+		if isCodexNativeVideoItemType(typ) {
+			filtered = append(filtered, item)
+			continue
+		}
 
 		// chatgpt.com codex (OAuth path) runs with store=false (forced by
 		// applyCodexOAuthTransform). Replaying a reasoning item with its rs_*
@@ -1872,6 +1883,15 @@ func isCodexExternalMessageOutputMap(item map[string]any, typ string) bool {
 	return ok && strings.TrimSpace(name) != ""
 }
 
+func isCodexNativeVideoItemType(typ string) bool {
+	switch typ {
+	case "video_metadata_call", "video_metadata_call_output", "video_read_call", "video_read_call_output":
+		return true
+	default:
+		return false
+	}
+}
+
 func isCodexToolCallItemType(typ string) bool {
 	switch typ {
 	case "function_call",
@@ -1886,7 +1906,7 @@ func isCodexToolCallItemType(typ string) bool {
 		"tool_search_output":
 		return true
 	default:
-		return false
+		return isCodexNativeVideoItemType(typ)
 	}
 }
 
