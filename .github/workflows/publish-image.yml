@@ -4,7 +4,6 @@ on:
   push:
     branches:
       - main
-      - codex/bailian-wan-video
   workflow_dispatch:
 
 permissions:
@@ -16,11 +15,10 @@ concurrency:
 
 jobs:
   prepare:
-    if: github.repository == 'nbb2025/sub2api' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/codex/bailian-wan-video')
+    if: github.repository == 'nbb2025/sub2api' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     outputs:
       image: ${{ steps.meta.outputs.image }}
-      channel: ${{ steps.meta.outputs.channel }}
       version: ${{ steps.meta.outputs.version }}
       date: ${{ steps.meta.outputs.date }}
     steps:
@@ -33,15 +31,9 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          case "$GITHUB_REF_NAME" in
-            main) channel=latest ;;
-            codex/bailian-wan-video) channel=wan3 ;;
-            *) exit 1 ;;
-          esac
           version="$(tr -d '\r\n' < backend/cmd/server/VERSION)-nbb.${GITHUB_SHA:0:12}"
           {
             echo "image=ghcr.io/${GITHUB_REPOSITORY,,}"
-            echo "channel=$channel"
             echo "version=$version"
             echo "date=$(git show -s --format=%cI "$GITHUB_SHA")"
           } >> "$GITHUB_OUTPUT"
@@ -142,7 +134,7 @@ jobs:
       packages: write
     env:
       IMAGE: ${{ needs.prepare.outputs.image }}
-      CHANNEL: ${{ needs.prepare.outputs.channel }}
+      CHANNEL: latest
     steps:
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
       - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4

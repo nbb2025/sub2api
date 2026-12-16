@@ -2,18 +2,13 @@
 
 此 Fork 使用 [Publish container image](https://github.com/nbb2025/sub2api/actions/workflows/publish-image.yml) 自动发布 `ghcr.io/nbb2025/sub2api`，仅构建 `linux/amd64`。
 
-| Git 分支 | 推送成功后更新的镜像标签 |
-| --- | --- |
-| `codex/bailian-wan-video` | `ghcr.io/nbb2025/sub2api:wan3` |
-| `main` | `ghcr.io/nbb2025/sub2api:latest` |
-
-每次构建还发布 `sha-完整提交SHA` 标签。Actions 的 `container-image-release` 附件与任务摘要提供该次完整镜像摘要，例如 `ghcr.io/nbb2025/sub2api@sha256:...`。生产环境建议固定该摘要；移动标签只在下一次主动拉取、重建应用容器时更新。Wan 3 分支没有合入 `main` 时，请使用 `wan3` 或它对应的摘要。
+仅推送到 `main` 或在 Actions 中为 `main` 手动运行镜像工作流时才会更新 `latest` 和 `sha-完整提交SHA`。Actions 的 `container-image-release` 附件与任务摘要提供不可变的镜像摘要。生产环境建议固定该摘要。历史 `wan3` 标签保留，后续不再更新。
 
 ## 自动构建
 
 工作流并行运行后端单元测试、PostgreSQL 计费集成测试和 Linux AMD64 镜像构建。发布前会核对平台、应用版本、提交号和 PostgreSQL 备份工具。验证全部通过后才更新标签，同时保留 SBOM 与构建来源证明。完整的 CI 和安全扫描也会在推送时运行。
 
-分支镜像发布使用工作流自带的 `GITHUB_TOKEN` 和 `packages: write` 权限。上述两个分支也支持在 Actions 手动运行发布。此 Fork 的 `v*` 标签和手动 Release 同样只构建 Linux AMD64 产物。
+分支镜像发布使用工作流自带的 `GITHUB_TOKEN` 和 `packages: write` 权限。此 Fork 推送版本标签时不会重复构建。手动 Release 只能从 `main` 运行，所选源码必须指向本次运行对应的主线提交。
 
 GitHub 首次创建 GHCR 包默认是私有。若重新创建或迁移仓库，管理员需在包设置里将可见性设为 **Public**，才能匿名拉取；公开代码仓库不会自动使包公开。可在 [容器包页面](https://github.com/users/nbb2025/packages/container/package/sub2api) 检查可见性。参考 [GitHub GHCR 文档](https://docs.github.com/en/packages/working-with-a-github-packages-registry/working-with-the-container-registry)。
 
@@ -36,11 +31,11 @@ docker compose exec -T postgres sh -c 'pg_dump -U "$POSTGRES_USER" -d "$POSTGRES
 下载只包含应用镜像的覆盖文件；下面以原文件名 `docker-compose.yml` 为例。若原来使用 `docker-compose.local.yml`、多份 `-f` 文件或 `-p` 项目名，所有命令继续使用原参数，并将镜像覆盖文件作为**最后一份** `-f`。
 
 ```bash
-curl -fL https://raw.githubusercontent.com/nbb2025/sub2api/codex/bailian-wan-video/deploy/docker-compose.image.yml \
+curl -fL https://raw.githubusercontent.com/nbb2025/sub2api/main/deploy/docker-compose.image.yml \
   -o docker-compose.image.yml
 
-# 可将 wan3 换成本次发布的 @sha256:... 完整镜像地址。
-export SUB2API_IMAGE=ghcr.io/nbb2025/sub2api:wan3
+# 可将 latest 换成本次发布的 @sha256:... 完整镜像地址。
+export SUB2API_IMAGE=ghcr.io/nbb2025/sub2api:latest
 
 docker compose -f docker-compose.yml -f docker-compose.image.yml config --images
 docker compose -f docker-compose.yml -f docker-compose.image.yml pull sub2api
@@ -52,7 +47,7 @@ docker compose -f docker-compose.yml -f docker-compose.image.yml ps sub2api
 
 ### 已采用本分支新版 Compose 模板时
 
-三个生产模板均支持 `SUB2API_IMAGE`，默认仍为原上游镜像。在现有 `.env` 设置 `SUB2API_IMAGE=ghcr.io/nbb2025/sub2api:wan3`（或完整摘要），使用原 Compose 命令执行 `pull sub2api`、`up -d --no-deps sub2api` 即可。仅修改 `.env` 不会改变旧版写死的 `image:`，旧版请使用上面的覆盖文件。
+三个生产模板均支持 `SUB2API_IMAGE`，默认仍为原上游镜像。在现有 `.env` 设置 `SUB2API_IMAGE=ghcr.io/nbb2025/sub2api:latest`（或完整摘要），使用原 Compose 命令执行 `pull sub2api`、`up -d --no-deps sub2api` 即可。仅修改 `.env` 不会改变旧版写死的 `image:`，旧版请使用上面的覆盖文件。
 
 ## 验证与回退
 

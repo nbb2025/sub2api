@@ -40,6 +40,8 @@ env:
 
 jobs:
   prepare:
+    # The fork publishes from main only. Tags must not trigger a second build.
+    if: github.repository != 'nbb2025/sub2api' || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')
     runs-on: ubuntu-latest
     outputs:
       sha: ${{ steps.plan.outputs.sha }}
@@ -62,6 +64,10 @@ jobs:
         with:
           ref: ${{ inputs.tag || github.ref }}
           fetch-depth: 0
+      - name: Require the selected source to match main
+        if: github.repository == 'nbb2025/sub2api'
+        shell: bash
+        run: test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
       - uses: actions/setup-python@v6
         with:
           python-version: '3.12'
