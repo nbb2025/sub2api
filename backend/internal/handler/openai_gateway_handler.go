@@ -524,7 +524,7 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 		body = cappedBody
 		ingressBodyChanged = true
 	}
-	if normalizedBody, changed := normalizeCodexUntrustedContext(body); changed {
+	if normalizedBody, changed := service.NormalizeCodexUntrustedContext(body); changed {
 		body = normalizedBody
 		ingressBodyChanged = true
 		reqLog.Info("openai.codex_untrusted_context_normalized",

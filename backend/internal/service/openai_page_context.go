@@ -1,4 +1,4 @@
-package handler
+package service
 
 import (
 	"bytes"
@@ -7,8 +7,6 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
-
-	"github.com/Wei-Shaw/sub2api/internal/service"
 )
 
 var codexSelectedPageName = regexp.MustCompile(`^codex_apps_selected_page_part_([1-9][0-9]*)_of_([1-9][0-9]*)$`)
@@ -23,17 +21,27 @@ var codexContextTagName = regexp.MustCompile(`^[A-Za-z0-9_]{1,128}$`)
 // The type and namespace are JSON strings, which appear literally unless a
 // \u escape spells their letters; without either the body cannot match.
 func mayContainCodexAgentContext(body []byte) bool {
-	if !service.JSONMayEscapePlainASCII(body) &&
+	if !JSONMayEscapePlainASCII(body) &&
 		(!bytes.Contains(body, []byte("function_call_output")) || !bytes.Contains(body, []byte("agent"))) {
 		return false
 	}
-	return service.ResponsesInputHasAgentFunctionCallOutput(body)
+	return ResponsesInputHasAgentFunctionCallOutput(body)
 }
 
-// Codex injects external context as standalone outputs, without a model tool call.
-// Use the legacy user-message representation for HTTP Responses interoperability.
-func normalizeCodexUntrustedContext(body []byte) ([]byte, bool) {
-	if !mayContainCodexAgentContext(body) || !service.HasUniqueJSONMembers(body) {
+// NormalizeCodexUntrustedContext renders standalone Codex agent context as
+// user messages for an HTTP Responses upstream.
+func NormalizeCodexUntrustedContext(body []byte) ([]byte, bool) {
+	return normalizeCodexAgentContext(body, false)
+}
+
+// The bridge also accepts standalone agent context but keeps its stricter
+// validation for browser snapshots and ambiguous tool call identifiers.
+func normalizeCodexBridgeContext(body []byte) ([]byte, bool) {
+	return normalizeCodexAgentContext(body, true)
+}
+
+func normalizeCodexAgentContext(body []byte, bridge bool) ([]byte, bool) {
+	if !mayContainCodexAgentContext(body) || !HasUniqueJSONMembers(body) {
 		return body, false
 	}
 	var request map[string]json.RawMessage
@@ -69,6 +77,9 @@ func normalizeCodexUntrustedContext(body []byte) ([]byte, bool) {
 		if json.Unmarshal(item["output"], &output) != nil || output == nil {
 			continue
 		}
+		if bridge && !validCodexBridgeContext(item, name, *output) {
+			continue
+		}
 		text, ok := codexUntrustedContextText(name, *output)
 		if !ok {
 			continue
@@ -101,6 +112,20 @@ func normalizeCodexUntrustedContext(body []byte) ([]byte, bool) {
 		return body, false
 	}
 	return encoded, true
+}
+
+func validCodexBridgeContext(item map[string]json.RawMessage, name, output string) bool {
+	for key := range item {
+		if key != "call_id" && strings.EqualFold(key, "call_id") {
+			return false
+		}
+	}
+	if name != "browser_tabs" {
+		return true
+	}
+	tabs, open := strings.CutPrefix(strings.TrimSpace(output), `<in-app-browser-context source="ambient-ui-state">`)
+	tabs, closed := strings.CutSuffix(tabs, `</in-app-browser-context>`)
+	return open && closed && strings.TrimSpace(tabs) != ""
 }
 
 // codexUntrustedContextText renders an agent context output as user text.
@@ -176,7 +201,7 @@ func validCodexPageContext(name, output string) bool {
 }
 
 func validCodexPageSnapshot(text string) bool {
-	if !service.HasUniqueJSONMembers([]byte(text)) {
+	if !HasUniqueJSONMembers([]byte(text)) {
 		return false
 	}
 	var snapshot map[string]json.RawMessage
