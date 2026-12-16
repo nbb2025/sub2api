@@ -26,12 +26,13 @@ def config(simple=False):
 
 def targets(simple=False):
     build = config()['builds'][0]
+    amd64_only = simple or os.environ.get('LINUX_AMD64_ONLY') == 'true'
     result = []
     for goos, goarch in itertools.product(build['goos'], build['goarch']):
         item = {'goos': goos, 'goarch': goarch}
         if any(all(item.get(k) == v for k, v in rule.items()) for rule in build.get('ignore', [])):
             continue
-        if not simple or item == {'goos': 'linux', 'goarch': 'amd64'}:
+        if not amd64_only or item == {'goos': 'linux', 'goarch': 'amd64'}:
             result.append(item)
     if not result:
         raise ValueError('empty release target matrix')
@@ -104,10 +105,12 @@ def generate_config(args):
         data['before'] = {'hooks': []}
         data['builds'] = [{'id': 'sub2api', 'skip': True}]
         data['archives'] = []
-        extra = [{'glob': 'release-input/sub2api_*.tar.gz'}, {'glob': 'release-input/sub2api_*.zip'}]
         if args.simple:
             data['checksum'] = {'disable': True}
         else:
+            extra = [{'glob': 'release-input/sub2api_*.tar.gz'}]
+            if any(target['goos'] == 'windows' for target in targets()):
+                extra.append({'glob': 'release-input/sub2api_*.zip'})
             data['release']['extra_files'] = extra
             data['checksum'] = {'name_template': 'checksums.txt', 'algorithm': 'sha256', 'extra_files': extra}
     Path(args.output).write_text(yaml.safe_dump(data, sort_keys=False, allow_unicode=True))

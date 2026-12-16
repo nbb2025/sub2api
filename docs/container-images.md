@@ -1,6 +1,6 @@
 # 镜像发布与升级
 
-此 Fork 使用 [Publish container image](https://github.com/nbb2025/sub2api/actions/workflows/publish-image.yml) 自动发布 `ghcr.io/nbb2025/sub2api`，支持 `linux/amd64`、`linux/arm64`。
+此 Fork 使用 [Publish container image](https://github.com/nbb2025/sub2api/actions/workflows/publish-image.yml) 自动发布 `ghcr.io/nbb2025/sub2api`，仅构建 `linux/amd64`。
 
 | Git 分支 | 推送成功后更新的镜像标签 |
 | --- | --- |
@@ -11,9 +11,9 @@
 
 ## 自动构建
 
-工作流使用本次提交构建，并行运行后端单元测试、Wan 3 PostgreSQL 计费集成测试与两个原生架构的镜像构建。每个架构都会编译前后端、发布架构摘要，并验证应用版本、提交号和 PostgreSQL 备份工具。测试与两个架构验证全部通过后才更新上述标签，同时发布 SBOM 与构建来源证明。完整的 CI 和安全扫描也会在推送时运行，可在 Actions 查看各自结果。
+工作流并行运行后端单元测试、PostgreSQL 计费集成测试和 Linux AMD64 镜像构建。发布前会核对平台、应用版本、提交号和 PostgreSQL 备份工具。验证全部通过后才更新标签，同时保留 SBOM 与构建来源证明。完整的 CI 和安全扫描也会在推送时运行。
 
-发布只使用工作流自带的 `GITHUB_TOKEN`，发布任务取得 `packages: write`；不需要把个人 Git/gh 凭据写入仓库或创建 PAT Secret。工作流仅允许此 Fork 的上述两个分支发布镜像；合入默认分支后也可在 Actions 中选择这两个分支手动运行。已有 `v*` 版本标签发布流程继续保留。
+分支镜像发布使用工作流自带的 `GITHUB_TOKEN` 和 `packages: write` 权限。上述两个分支也支持在 Actions 手动运行发布。此 Fork 的 `v*` 标签和手动 Release 同样只构建 Linux AMD64 产物。
 
 GitHub 首次创建 GHCR 包默认是私有。若重新创建或迁移仓库，管理员需在包设置里将可见性设为 **Public**，才能匿名拉取；公开代码仓库不会自动使包公开。可在 [容器包页面](https://github.com/users/nbb2025/packages/container/package/sub2api) 检查可见性。参考 [GitHub GHCR 文档](https://docs.github.com/en/packages/working-with-a-github-packages-registry/working-with-the-container-registry)。
 

@@ -7,7 +7,7 @@ if [[ ${SIMPLE_RELEASE:-false} != true && ${DOCKERHUB_USERNAME:-skip} != skip ]]
   registries+=("${DOCKERHUB_USERNAME}/sub2api")
 fi
 arches=(amd64 arm64)
-if [[ ${SIMPLE_RELEASE:-false} == true ]]; then arches=(amd64); fi
+if [[ ${SIMPLE_RELEASE:-false} == true || ${LINUX_AMD64_ONLY:-false} == true ]]; then arches=(amd64); fi
 for arch in "${arches[@]}"; do
   args=(--platform "linux/$arch" --file ".release-context/$arch/Dockerfile"
     --label "org.opencontainers.image.version=$RELEASE_VERSION"
@@ -30,9 +30,11 @@ if [[ ${DRY_RUN:-false} != true && ${SIMPLE_RELEASE:-false} != true ]]; then
   major=${RELEASE_VERSION%%.*}
   minor=${RELEASE_VERSION#*.}; minor=${minor%%.*}
   for registry in "${registries[@]}"; do
+    sources=()
+    for arch in "${arches[@]}"; do sources+=("$registry:$RELEASE_VERSION-$arch"); done
     docker buildx imagetools create \
       --tag "$registry:$RELEASE_VERSION" --tag "$registry:latest" \
       --tag "$registry:$major.$minor" --tag "$registry:$major" \
-      "$registry:$RELEASE_VERSION-amd64" "$registry:$RELEASE_VERSION-arm64"
+      "${sources[@]}"
   done
 fi

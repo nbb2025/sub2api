@@ -71,15 +71,9 @@ jobs:
 
   build:
     needs: prepare
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - arch: amd64
-            runner: ubuntu-24.04
-          - arch: arm64
-            runner: ubuntu-24.04-arm
-    runs-on: ${{ matrix.runner }}
+    runs-on: ubuntu-24.04
+    outputs:
+      digest: ${{ steps.build.outputs.digest }}
     timeout-minutes: 45
     permissions:
       contents: read
@@ -105,7 +99,7 @@ jobs:
         with:
           context: .
           file: Dockerfile
-          platforms: linux/${{ matrix.arch }}
+          platforms: linux/amd64
           tags: ${{ env.IMAGE }}
           outputs: type=image,push-by-digest=true,name-canonical=true,push=true
           provenance: mode=max
@@ -122,8 +116,8 @@ jobs:
             org.opencontainers.image.revision=${{ github.sha }}
             org.opencontainers.image.version=${{ needs.prepare.outputs.version }}
             org.opencontainers.image.created=${{ needs.prepare.outputs.date }}
-          cache-from: type=gha,scope=container-${{ matrix.arch }}
-          cache-to: type=gha,mode=max,scope=container-${{ matrix.arch }}
+          cache-from: type=gha,scope=container-amd64
+          cache-to: type=gha,mode=max,scope=container-amd64
       - name: Smoke-test the published digest on its native CPU
         env:
           DIGEST: ${{ steps.build.outputs.digest }}
@@ -137,14 +131,7 @@ jobs:
           docker run --rm --entrypoint /usr/local/bin/pg_dump "$ref" --version
           docker run --rm --entrypoint /usr/local/bin/psql "$ref" --version
           test "$(docker image inspect "$ref" --format '{{index .Config.Labels "org.opencontainers.image.revision"}}')" = "$GITHUB_SHA"
-          mkdir -p "$RUNNER_TEMP/digests"
-          touch "$RUNNER_TEMP/digests/${DIGEST#sha256:}"
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        with:
-          name: image-digest-${{ matrix.arch }}
-          path: ${{ runner.temp }}/digests/*
-          if-no-files-found: error
-          retention-days: 3
+          test "$(docker image inspect "$ref" --format '{{.Os}}/{{.Architecture}}')" = linux/amd64
 
   publish:
     needs: [prepare, validate, build]
@@ -163,41 +150,32 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
-        with:
-          pattern: image-digest-*
-          merge-multiple: true
-          path: ${{ runner.temp }}/digests
-      - name: Publish tags only after both architectures pass
+      - name: Publish verified Linux AMD64 image
+        env:
+          DIGEST: ${{ needs.build.outputs.digest }}
         shell: bash
         run: |
           set -euo pipefail
-          shopt -s nullglob
-          files=("$RUNNER_TEMP/digests/"*)
-          test "${#files[@]}" -eq 2
-          sources=()
-          for file in "${files[@]}"; do
-            digest="${file##*/}"
-            [[ "$digest" =~ ^[a-f0-9]{64}$ ]]
-            sources+=("$IMAGE@sha256:$digest")
-          done
+          [[ "$DIGEST" =~ ^sha256:[a-f0-9]{64}$ ]]
+          docker buildx imagetools inspect "$IMAGE@$DIGEST" --raw > "$RUNNER_TEMP/manifest.json"
+          # BuildKit stores provenance and SBOM attestations alongside the runnable image.
+          jq -e '[.manifests[] | select(.annotations["vnd.docker.reference.type"] != "attestation-manifest")
+            | .platform | .os + "/" + .architecture] == ["linux/amd64"]' "$RUNNER_TEMP/manifest.json"
           docker buildx imagetools create \
             --tag "$IMAGE:$CHANNEL" \
             --tag "$IMAGE:sha-$GITHUB_SHA" \
-            "${sources[@]}"
-          docker buildx imagetools inspect "$IMAGE:sha-$GITHUB_SHA" --raw > "$RUNNER_TEMP/manifest.json"
-          jq -e '[.manifests[].platform | select(.os == "linux") | .architecture] | unique == ["amd64", "arm64"]' "$RUNNER_TEMP/manifest.json"
+            "$IMAGE@$DIGEST"
           digest="$(docker buildx imagetools inspect "$IMAGE:sha-$GITHUB_SHA" --format '{{json .Manifest.Digest}}' | tr -d '"')"
-          [[ "$digest" =~ ^sha256:[a-f0-9]{64}$ ]]
+          test "$digest" = "$DIGEST"
           jq -n --arg image "$IMAGE" --arg channel "$CHANNEL" --arg sha "$GITHUB_SHA" --arg digest "$digest" \
-            '{image:$image,channel:$channel,commit:$sha,digest:$digest,pinned_image:($image+"@"+$digest),platforms:["linux/amd64","linux/arm64"]}' \
+            '{image:$image,channel:$channel,commit:$sha,digest:$digest,pinned_image:($image+"@"+$digest),platforms:["linux/amd64"]}' \
             > "$RUNNER_TEMP/image-release.json"
           {
             echo '## Published container image'
             echo "- Channel: \`$IMAGE:$CHANNEL\`"
             echo "- Commit: \`$GITHUB_SHA\`"
             echo "- Pinned image: \`$IMAGE@$digest\`"
-            echo '- Platforms: linux/amd64, linux/arm64'
+            echo '- Platforms: linux/amd64'
             echo '- Existing servers are not automatically restarted.'
           } >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7

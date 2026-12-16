@@ -22,6 +22,7 @@ spec.loader.exec_module(release)
 
 class ReleaseMatrixTest(unittest.TestCase):
     def setUp(self):
+        self.enterContext(patch.dict(os.environ, {'LINUX_AMD64_ONLY': 'false'}))
         self.previous = Path.cwd()
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
@@ -56,6 +57,23 @@ class ReleaseMatrixTest(unittest.TestCase):
         self.assertEqual(len(full), 5)
         self.assertNotIn({'goos': 'windows', 'goarch': 'arm64'}, full)
         self.assertEqual(release.targets(True), [{'goos': 'linux', 'goarch': 'amd64'}])
+
+    @patch.dict(os.environ, {'LINUX_AMD64_ONLY': 'true', 'GITHUB_OUTPUT': 'outputs'})
+    def test_linux_amd64_only_retains_release_archive_and_checksum(self):
+        for dry_run in (False, True):
+            args = argparse.Namespace(ref='v9.8.7', dry_run=dry_run, simple=False, allow_version_mismatch=False)
+            with patch.object(subprocess, 'check_output', return_value='a' * 40 + '\n'):
+                release.plan(args)
+            output = dict(line.split('=', 1) for line in Path('outputs').read_text().splitlines())
+            self.assertEqual(json.loads(output['matrix'])['include'], [{'goos': 'linux', 'goarch': 'amd64'}])
+            self.assertEqual(output['simple'], 'false')
+        release.verify(self.fixture_artifacts())
+        with self.assertRaisesRegex(ValueError, 'unsupported build target'):
+            release.generate_config(argparse.Namespace(mode='build', goos='linux', goarch='arm64', output='leaf.yaml'))
+        release.generate_config(argparse.Namespace(mode='publish', simple=False, output='publisher.yaml'))
+        data = yaml.safe_load(Path('publisher.yaml').read_text())
+        self.assertEqual(data['release']['extra_files'], [{'glob': 'release-input/sub2api_*.tar.gz'}])
+        self.assertEqual(data['checksum']['extra_files'], data['release']['extra_files'])
 
     def test_leaf_keeps_packaging_and_selects_only_one_target(self):
         original = release.config()
@@ -181,17 +199,20 @@ class ReleaseMatrixTest(unittest.TestCase):
         docker = fake_bin / 'docker'
         docker.write_text('#!/bin/sh\nprintf "%s\\n" "$*" >> "$DOCKER_LOG"\n')
         docker.chmod(0o755)
-        for simple in (False, True):
-            with self.subTest(simple=simple):
-                log_path = Path(f'docker-{simple}.log').resolve()
+        for simple, amd64_only in ((False, False), (True, False), (False, True), (True, True)):
+            with self.subTest(simple=simple, amd64_only=amd64_only):
+                log_path = Path(f'docker-{simple}-{amd64_only}.log').resolve()
                 env = {**os.environ, 'PATH': str(fake_bin.resolve()) + os.pathsep + os.environ['PATH'],
                        'DOCKER_LOG': str(log_path), 'RUNNER_TEMP': self.temp.name,
                        'RELEASE_VERSION': '9.8.7', 'RELEASE_SHA': 'a' * 40, 'GITHUB_REPOSITORY': 'ExampleOwner/sub2api',
+                       'LINUX_AMD64_ONLY': str(amd64_only).lower(),
                        'DRY_RUN': 'false', 'SIMPLE_RELEASE': str(simple).lower(), 'DOCKERHUB_USERNAME': 'fixturehub'}
                 subprocess.run(['bash', str(ROOT / '.github/release-tools/release-images.sh')], env=env, check=True)
                 log = log_path.read_text()
                 self.assertIn('--push', log)
-                self.assertEqual(log.count('buildx build'), 1 if simple else 2)
+                self.assertEqual(log.count('buildx build'), 1 if simple or amd64_only else 2)
+                self.assertIn('--platform linux/amd64', log)
+                self.assertEqual('arm64' in log, not (simple or amd64_only))
                 if simple:
                     self.assertNotIn('fixturehub', log)
                     self.assertNotIn('imagetools', log)
