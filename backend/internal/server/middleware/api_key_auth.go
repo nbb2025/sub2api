@@ -188,7 +188,11 @@ func apiKeyAuthWithSubscription(apiKeyService *service.APIKeyService, subscripti
 			((apiKey.Group.Platform == service.PlatformHFsyAPI || apiKey.Group.Platform == service.PlatformComposite) && hfsyNativeRead ||
 				apiKey.Group.Platform == service.PlatformHFsyAPI && strings.Contains(c.Request.URL.Path, "/videos/") &&
 					isBailianVideoTaskRead(c.Request.Method, c.Request.URL.Path))
-		skipBilling := c.Request.URL.Path == "/v1/usage" || billingInfoRequest || isAsyncImageTaskRead(c.Request.Method, c.Request.URL.Path) || bailianTaskRead || hfsyTaskRead
+		skipBilling := c.Request.URL.Path == "/v1/usage" ||
+			billingInfoRequest ||
+			isAsyncImageTaskRead(c.Request.Method, c.Request.URL.Path) ||
+			isStagedFileDelete(c.Request.Method, c.Request.URL.Path) ||
+			bailianTaskRead || hfsyTaskRead
 
 		// ── 4. SimpleMode → early return ─────────────────────────────
 
@@ -384,6 +388,13 @@ func isBailianVideoTaskRead(method, path string) bool {
 		}
 	}
 	return false
+}
+
+func isStagedFileDelete(method, path string) bool {
+	if method != http.MethodDelete {
+		return false
+	}
+	return strings.HasPrefix(path, "/v1/files/") || strings.HasPrefix(path, "/files/")
 }
 
 // GetAPIKeyFromContext 从上下文中获取API key
