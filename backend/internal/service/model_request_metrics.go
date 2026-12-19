@@ -26,6 +26,7 @@ type ModelRequestMetrics struct {
 type ModelRequestDisplayItem struct {
 	GroupID                     int64    `json:"group_id"`
 	Model                       string   `json:"model"`
+	AvgFirstTokenMs             *float64 `json:"avg_first_token_ms"`
 	AvgLatencyMs                *float64 `json:"avg_latency_ms"`
 	StreamOutputTokensPerSecond *float64 `json:"stream_output_tokens_per_second"`
 	ModelRequestStatus
@@ -52,6 +53,7 @@ type ModelRequestMetric struct {
 	Model                       string
 	Succeeded                   int64 `json:"-"`
 	Failed                      int64 `json:"-"`
+	AvgFirstTokenMs             *float64
 	AvgLatencyMs                *float64
 	TokensPerSecond             *float64
 	StreamOutputTokensPerSecond *float64
@@ -101,6 +103,13 @@ func roundModelRequestMetric(value *float64, scale float64) *float64 {
 	return &rounded
 }
 
+func roundModelRequestDurationMs(value *float64) *float64 {
+	if value != nil && *value >= 1000 {
+		return roundModelRequestMetric(value, 0.1)
+	}
+	return roundModelRequestMetric(value, 1)
+}
+
 func newModelRequestMetrics(start, end time.Time, items []ModelRequestMetric) *ModelRequestMetrics {
 	metrics := &ModelRequestMetrics{
 		WindowStart: start, WindowEnd: end, BucketSeconds: modelMetricsBucketSeconds,
@@ -114,13 +123,10 @@ func newModelRequestMetrics(start, end time.Time, items []ModelRequestMetric) *M
 	byGroup := make(map[int64]*groupOutcomes)
 	var groupIDs []int64
 	for _, item := range items {
-		latencyScale := 1.0
-		if item.AvgLatencyMs != nil && *item.AvgLatencyMs >= 1000 {
-			latencyScale = 0.1
-		}
 		metrics.Items = append(metrics.Items, ModelRequestDisplayItem{
 			GroupID: item.GroupID, Model: item.Model,
-			AvgLatencyMs:                roundModelRequestMetric(item.AvgLatencyMs, latencyScale),
+			AvgFirstTokenMs:             roundModelRequestDurationMs(item.AvgFirstTokenMs),
+			AvgLatencyMs:                roundModelRequestDurationMs(item.AvgLatencyMs),
 			StreamOutputTokensPerSecond: roundModelRequestMetric(item.StreamOutputTokensPerSecond, 10),
 			ModelRequestStatus:          modelRequestStatus(item.Succeeded, item.Failed, item.Buckets),
 		})

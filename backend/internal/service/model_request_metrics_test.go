@@ -74,10 +74,10 @@ func TestModelRequestMetricsClassifiesBucketsAtNinetyPercent(t *testing.T) {
 
 func TestModelRequestMetricsResponseExposesOnlyDisplayAggregates(t *testing.T) {
 	start := time.Date(2026, time.November, 10, 0, 0, 0, 0, time.UTC)
-	latency, overallRate, streamRate := 2356.8, 22.1234, 48.642
+	latency, firstToken, overallRate, streamRate := 2356.8, 421.7, 22.1234, 48.642
 	metrics := newModelRequestMetrics(start, start.Add(modelMetricsWindow), []ModelRequestMetric{
 		{
-			GroupID: 1, Model: "first", Succeeded: 9, Failed: 1, AvgLatencyMs: &latency,
+			GroupID: 1, Model: "first", Succeeded: 9, Failed: 1, AvgLatencyMs: &latency, AvgFirstTokenMs: &firstToken,
 			TokensPerSecond: &overallRate, StreamOutputTokensPerSecond: &streamRate, StreamOutputSamples: 7,
 			Buckets: []ModelRequestMetricBucket{{Index: 0, Succeeded: 9}, {Index: 1, Failed: 1}},
 		},
@@ -88,9 +88,9 @@ func TestModelRequestMetricsResponseExposesOnlyDisplayAggregates(t *testing.T) {
 	require.JSONEq(t, `{
 		"window_start":"2026-11-10T00:00:00Z", "window_end":"2026-11-11T00:00:00Z", "bucket_seconds":3600,
 		"items":[
-			{"group_id":1,"model":"first","avg_latency_ms":2360,"stream_output_tokens_per_second":48.6,
+			{"group_id":1,"model":"first","avg_latency_ms":2360,"avg_first_token_ms":422,"stream_output_tokens_per_second":48.6,
 			 "success_rate":0.9,"buckets":[{"index":0,"state":"success"},{"index":1,"state":"failure"}]},
-			{"group_id":1,"model":"second","avg_latency_ms":null,"stream_output_tokens_per_second":null,
+			{"group_id":1,"model":"second","avg_latency_ms":null,"avg_first_token_ms":null,"stream_output_tokens_per_second":null,
 			 "success_rate":0,"buckets":[{"index":0,"state":"failure"}]}
 		],
 		"groups":[{"group_id":1,"success_rate":0.692,"buckets":[{"index":0,"state":"mixed"},{"index":1,"state":"failure"}]}]

@@ -66,12 +66,30 @@ func TestModelRequestMetricsRollingWindow(t *testing.T) {
 	usage(start.Add(time.Hour), group.ID, "client:partial", "upstream-model", &alias, 1000, &fourSeconds, 0)
 	setFirstTokenTiming("local:a", true, false, 400)
 	setFirstTokenTiming("local:b", false, true, 1000)
+	setFirstTokenTiming("local:c", true, false, 600) // missing total duration
+	setFirstTokenTiming("local:before", true, false, 800)
+	setFirstTokenTiming("local:after", true, false, 800)
 	setFirstTokenTiming("local:other", false, false, 2000)
 	setFirstTokenTiming("client:partial", true, false, 1000)
 	usage(start, group.ID, "local:single-token", "no-timing", nil, 1, &oneSecond, 0)
 	setFirstTokenTiming("local:single-token", true, false, 500)
 	usage(start, group.ID, "local:no-output-interval", "no-timing", nil, 100, &oneSecond, 0)
 	setFirstTokenTiming("local:no-output-interval", true, false, oneSecond)
+	// Two samples in one bucket and one in another must be averaged per request.
+	for _, sample := range []struct {
+		id                         string
+		hour, first, output, video int
+	}{
+		{"early", 0, 100, 10, 0}, {"early-2", 0, 200, 10, 0}, {"late", 23, 900, 10, 0},
+		{"zero-time", 0, 0, 10, 0}, {"late-time", 0, 1001, 10, 0}, {"no-output", 0, 300, 0, 0},
+		{"video", 0, 300, 10, 1}, {"image", 0, 300, 10, 0},
+	} {
+		id := "local:ttft-" + sample.id
+		usage(start.Add(time.Duration(sample.hour)*time.Hour), group.ID, id, "weighted", nil, sample.output, &oneSecond, sample.video)
+		setFirstTokenTiming(id, true, false, sample.first)
+	}
+	_, err := integrationDB.ExecContext(ctx, "UPDATE usage_logs SET image_count=1 WHERE api_key_id=$1 AND request_id='local:ttft-image'", key.ID)
+	require.NoError(t, err)
 	const chat = "/v1/chat/completions"
 	logError(start.Add(time.Hour), "partial", "partial", alias, chat, "provider", 502, false)
 	logError(start.Add(time.Hour), "partial", "partial", alias, chat, "provider", 502, false)
@@ -92,7 +110,7 @@ func TestModelRequestMetricsRollingWindow(t *testing.T) {
 	require.NoError(t, repo.SaveModelVideoOutcome(ctx, complete))
 	require.NoError(t, repo.SaveModelVideoOutcome(ctx, service.ModelVideoOutcome{GroupID: group.ID, APIKeyID: key.ID,
 		RequestID: "grok-video:failed", Model: videoModel, CompletedAt: videoAt}))
-	_, err := integrationDB.ExecContext(ctx, `INSERT INTO bailian_video_tasks (task_key, payload, state, updated_at)
+	_, err = integrationDB.ExecContext(ctx, `INSERT INTO bailian_video_tasks (task_key, payload, state, updated_at)
 		VALUES ('model-metrics-bailian', jsonb_build_object('group_id',$1::bigint,'pending',jsonb_build_object('original_model','wan-alias')),'failed',$2)`, group.ID, videoAt)
 	require.NoError(t, err)
 
@@ -109,6 +127,10 @@ func TestModelRequestMetricsRollingWindow(t *testing.T) {
 	require.EqualValues(t, 3, model.Succeeded)
 	require.EqualValues(t, 2, model.Failed)
 	require.Equal(t, 1500.0, *model.AvgLatencyMs)
+	require.NotNil(t, model.AvgFirstTokenMs)
+	require.Equal(t, 700.0, *model.AvgFirstTokenMs)
+	require.NotNil(t, byGroup[group.ID]["weighted"].AvgFirstTokenMs)
+	require.Equal(t, 400.0, *byGroup[group.ID]["weighted"].AvgFirstTokenMs)
 	require.Equal(t, 30.0, *model.TokensPerSecond)
 	require.EqualValues(t, 2, model.StreamOutputSamples)
 	require.NotNil(t, model.StreamOutputTokensPerSecond)
@@ -118,16 +140,22 @@ func TestModelRequestMetricsRollingWindow(t *testing.T) {
 	}, model.Buckets)
 	require.EqualValues(t, 1, byGroup[other.ID]["gpt-alias"].Succeeded)
 	require.EqualValues(t, 0, byGroup[other.ID]["gpt-alias"].Failed)
+	require.Nil(t, byGroup[other.ID]["gpt-alias"].AvgFirstTokenMs)
 	require.Nil(t, byGroup[other.ID]["gpt-alias"].StreamOutputTokensPerSecond)
 	require.Zero(t, byGroup[other.ID]["gpt-alias"].StreamOutputSamples)
+	// A single token or a response completed in the same millisecond has TTFT but no output rate.
+	require.NotNil(t, byGroup[group.ID]["no-timing"].AvgFirstTokenMs)
+	require.Equal(t, 750.0, *byGroup[group.ID]["no-timing"].AvgFirstTokenMs)
 	require.Nil(t, byGroup[group.ID]["no-timing"].StreamOutputTokensPerSecond)
 	require.Zero(t, byGroup[group.ID]["no-timing"].StreamOutputSamples)
 	video := byGroup[group.ID][videoModel]
 	require.Equal(t, []service.ModelRequestMetricBucket{{Index: 2, Succeeded: 1, Failed: 1}}, video.Buckets)
 	require.Equal(t, 3900.0, *video.AvgLatencyMs)
+	require.Nil(t, video.AvgFirstTokenMs)
 	require.Nil(t, video.TokensPerSecond)
 	require.Nil(t, video.StreamOutputTokensPerSecond)
 	wan := byGroup[group.ID]["wan-alias"]
 	require.Equal(t, []service.ModelRequestMetricBucket{{Index: 2, Failed: 1}}, wan.Buckets)
 	require.Nil(t, wan.AvgLatencyMs)
+	require.Nil(t, wan.AvgFirstTokenMs)
 }

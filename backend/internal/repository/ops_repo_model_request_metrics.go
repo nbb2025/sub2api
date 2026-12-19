@@ -31,8 +31,8 @@ WITH failures AS MATERIALIZED (
 ), outcomes AS (
   SELECT u.group_id, LOWER(BTRIM(COALESCE(NULLIF(BTRIM(u.requested_model), ''), u.model))) AS model,
     u.created_at AS completed_at, TRUE AS succeeded, NULLIF(u.duration_ms, 0)::bigint AS latency_ms,
-    CASE WHEN (u.stream OR u.openai_ws_mode) AND u.first_token_ms > 0 AND u.first_token_ms < u.duration_ms
-      THEN u.duration_ms - u.first_token_ms END AS stream_output_ms,
+    CASE WHEN (u.stream OR u.openai_ws_mode) AND u.first_token_ms > 0 AND u.first_token_ms <= u.duration_ms
+      THEN u.first_token_ms END AS first_token_ms,
     CASE WHEN u.output_tokens > 0 AND u.duration_ms > 0
       AND u.image_count = 0 AND u.image_output_tokens = 0 AND COALESCE(u.billing_mode, '') <> 'image'
       AND COALESCE(u.video_count, 0) = 0 AND u.video_usage IS NULL
@@ -66,22 +66,30 @@ WITH failures AS MATERIALIZED (
   FROM bailian_video_tasks
   WHERE state = 'failed' AND updated_at >= $1 AND updated_at < $2
     AND jsonb_typeof(payload->'group_id') = 'number'
+), timed AS (
+  -- Only text output has a first token. Measuring output speed additionally
+  -- requires another token and a positive interval after the first one.
+  SELECT *, CASE WHEN output_tokens > 0 THEN first_token_ms END AS ttft_ms,
+    CASE WHEN output_tokens > 1 AND first_token_ms < latency_ms THEN latency_ms - first_token_ms END AS stream_output_ms
+  FROM outcomes WHERE model <> '' AND group_id > 0
 ), hourly AS (
   SELECT group_id, model, FLOOR(EXTRACT(EPOCH FROM completed_at - $1::timestamptz) / $3::int)::int AS bucket,
     COUNT(*) FILTER (WHERE succeeded) AS succeeded,
     COUNT(*) FILTER (WHERE NOT succeeded) AS failed,
     COALESCE(SUM(latency_ms) FILTER (WHERE succeeded AND latency_ms > 0), 0)::double precision AS latency_total,
     COUNT(*) FILTER (WHERE succeeded AND latency_ms > 0) AS latency_samples,
+    COALESCE(SUM(ttft_ms), 0)::double precision AS first_token_total,
+    COUNT(ttft_ms) AS first_token_samples,
     COALESCE(SUM(output_tokens), 0)::double precision AS tokens,
     COALESCE(SUM(latency_ms) FILTER (WHERE output_tokens > 0), 0)::double precision AS token_latency,
-    COALESCE(SUM(output_tokens - 1) FILTER (WHERE output_tokens > 1 AND stream_output_ms IS NOT NULL), 0)::double precision AS stream_tokens,
-    COALESCE(SUM(stream_output_ms) FILTER (WHERE output_tokens > 1), 0)::double precision AS stream_latency,
-    COUNT(stream_output_ms) FILTER (WHERE output_tokens > 1) AS stream_samples
-  FROM outcomes WHERE model <> '' AND group_id > 0
+    COALESCE(SUM(output_tokens - 1) FILTER (WHERE stream_output_ms IS NOT NULL), 0)::double precision AS stream_tokens,
+    COALESCE(SUM(stream_output_ms), 0)::double precision AS stream_latency,
+    COUNT(stream_output_ms) AS stream_samples
+  FROM timed
   GROUP BY group_id, model, bucket
 )
 SELECT group_id, model, bucket, succeeded, failed, latency_total, latency_samples,
-       tokens, token_latency, stream_tokens, stream_latency, stream_samples
+       first_token_total, first_token_samples, tokens, token_latency, stream_tokens, stream_latency, stream_samples
 FROM hourly ORDER BY group_id, model, bucket
 `
 
@@ -94,9 +102,9 @@ func (r *opsRepository) GetModelRequestMetrics(ctx context.Context, start, end t
 
 	items := make([]service.ModelRequestMetric, 0)
 	var current *service.ModelRequestMetric
-	var latencyTotal, tokenCount, tokenLatency float64
+	var latencyTotal, firstTokenTotal, tokenCount, tokenLatency float64
 	var streamTokenCount, streamLatency float64
-	var latencySamples int64
+	var latencySamples, firstTokenSamples int64
 	finish := func() {
 		if current == nil {
 			return
@@ -104,6 +112,10 @@ func (r *opsRepository) GetModelRequestMetrics(ctx context.Context, start, end t
 		if latencySamples > 0 {
 			avg := latencyTotal / float64(latencySamples)
 			current.AvgLatencyMs = &avg
+		}
+		if firstTokenSamples > 0 {
+			avg := firstTokenTotal / float64(firstTokenSamples)
+			current.AvgFirstTokenMs = &avg
 		}
 		if tokenLatency > 0 {
 			rate := tokenCount * 1000 / tokenLatency
@@ -116,18 +128,19 @@ func (r *opsRepository) GetModelRequestMetrics(ctx context.Context, start, end t
 		items = append(items, *current)
 	}
 	for rows.Next() {
-		var groupID, samples, streamSamples int64
+		var groupID, samples, ttftSamples, streamSamples int64
 		var model string
 		var bucket service.ModelRequestMetricBucket
-		var latency, tokens, duration, streamTokens, streamDuration float64
+		var latency, ttft, tokens, duration, streamTokens, streamDuration float64
 		if err := rows.Scan(&groupID, &model, &bucket.Index, &bucket.Succeeded, &bucket.Failed,
-			&latency, &samples, &tokens, &duration, &streamTokens, &streamDuration, &streamSamples); err != nil {
+			&latency, &samples, &ttft, &ttftSamples, &tokens, &duration, &streamTokens, &streamDuration, &streamSamples); err != nil {
 			return nil, err
 		}
 		if current == nil || current.GroupID != groupID || current.Model != model {
 			finish()
 			current = &service.ModelRequestMetric{GroupID: groupID, Model: model}
 			latencyTotal, latencySamples, tokenCount, tokenLatency = 0, 0, 0, 0
+			firstTokenTotal, firstTokenSamples = 0, 0
 			streamTokenCount, streamLatency = 0, 0
 		}
 		current.Succeeded += bucket.Succeeded
@@ -136,6 +149,8 @@ func (r *opsRepository) GetModelRequestMetrics(ctx context.Context, start, end t
 		current.Buckets = append(current.Buckets, bucket)
 		latencyTotal += latency
 		latencySamples += samples
+		firstTokenTotal += ttft
+		firstTokenSamples += ttftSamples
 		tokenCount += tokens
 		tokenLatency += duration
 		streamTokenCount += streamTokens
