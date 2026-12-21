@@ -985,6 +985,21 @@ func recordGrokMediaUsage(
 		}
 	}
 	requestPayloadHash := service.HashUsageRequestPayload(payloadForHash)
+	releaseClaim := func(ctx context.Context) {
+		if videoTaskID == "" {
+			return
+		}
+		// A billing write or settlement marker can outlive its deadline.
+		// Give claim cleanup its own short, bounded retry window.
+		releaseCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+		defer cancel()
+		if err := h.gatewayService.ReleaseGrokVideoBilling(releaseCtx, videoTaskID, subject.UserID, apiKey.ID); err != nil {
+			reqLog.Warn("grok_media.video_billing_claim_release_failed",
+				zap.String("request_id", videoTaskID),
+				zap.Error(err),
+			)
+		}
+	}
 	record := func(ctx context.Context) error {
 		if err := h.gatewayService.RecordUsage(ctx, &service.OpenAIRecordUsageInput{
 			Result:             result,
@@ -1002,14 +1017,7 @@ func recordGrokMediaUsage(
 			SessionID:          sessionID,
 			ChannelUsageFields: channelUsageFields,
 		}); err != nil {
-			if videoTaskID != "" {
-				if releaseErr := h.gatewayService.ReleaseGrokVideoBilling(ctx, videoTaskID, subject.UserID, apiKey.ID); releaseErr != nil {
-					reqLog.Warn("grok_media.video_billing_claim_release_failed",
-						zap.String("request_id", videoTaskID),
-						zap.Error(releaseErr),
-					)
-				}
-			}
+			releaseClaim(ctx)
 			logger.L().With(
 				zap.String("component", "handler.openai_gateway.grok_media"),
 				zap.Int64("user_id", subject.UserID),
@@ -1034,11 +1042,14 @@ func recordGrokMediaUsage(
 		if err := h.gatewayService.MarkBailianVideoSettled(ctx, videoTaskID, subject.UserID, apiKey.ID); err != nil {
 			// SQL already committed. Release the short claim so a later poll can
 			// recover through the same stable SQL dedup key if the marker is lost.
-			_ = h.gatewayService.ReleaseGrokVideoBilling(ctx, videoTaskID, subject.UserID, apiKey.ID)
+			releaseClaim(ctx)
 			reqLog.Warn("video_task.settled_marker_failed", zap.Error(err))
 		}
 		return nil
 	}
-	h.submitOpenAIUsageRecordTask(c.Request.Context(), result, func(ctx context.Context) { _ = record(ctx) })
+	// This path only submits generated images and claimed video completions.
+	// Seedance bills completion tokens with VideoCount == 0, so the generic
+	// media-count check would silently drop a claimed task on queue overflow.
+	h.submitMandatoryUsageRecordTask(c.Request.Context(), func(ctx context.Context) { _ = record(ctx) })
 	return nil
 }
