@@ -510,7 +510,9 @@ func TestForwardAsCompatStreaming_UpstreamErrorEventFailsOver(t *testing.T) {
 			wantStatus int
 		}{
 			{name: "before_output", stream: beforeOutput, wantStatus: 529},
-			{name: "after_output", stream: anthropicStreamWithInBandError("Overloaded", ""), wantStatus: http.StatusForbidden},
+			{name: "after_output", stream: anthropicStreamWithInBandError("Overloaded", ""), wantStatus: 529},
+			{name: "permission_after_output", stream: strings.Replace(anthropicStreamWithInBandError("Denied", ""), "overloaded_error", "permission_error", 1), wantStatus: http.StatusForbidden},
+			{name: "bridge_after_output", stream: strings.Replace(anthropicStreamWithInBandError("invalid structured reply from Messages upstream", ""), "overloaded_error", "api_error", 1), wantStatus: http.StatusBadGateway},
 		} {
 			t.Run(endpoint+"/"+tc.name, func(t *testing.T) {
 				gin.SetMode(gin.TestMode)
@@ -542,6 +544,10 @@ func TestForwardAsCompatStreaming_UpstreamErrorEventFailsOver(t *testing.T) {
 				var failoverErr *UpstreamFailoverError
 				require.ErrorAs(t, err, &failoverErr)
 				require.Equal(t, tc.wantStatus, failoverErr.StatusCode)
+				if tc.name == "bridge_after_output" {
+					require.Equal(t, InvalidStructuredReply, failoverErr.Reason)
+					require.Equal(t, NextAccountStop, failoverErr.NextAccountAction)
+				}
 				require.Nil(t, result)
 			})
 		}

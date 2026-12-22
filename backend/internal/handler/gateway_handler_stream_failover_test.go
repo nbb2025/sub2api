@@ -12,6 +12,46 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestInvalidStructuredReplyDoesNotBecomeForbidden(t *testing.T) {
+	for _, path := range []string{"/v1/messages", "/v1/responses", "/v1/chat/completions"} {
+		for _, started := range []bool{false, true} {
+			if started && path != "/v1/messages" {
+				continue
+			}
+			w := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(w)
+			c.Request = httptest.NewRequest(http.MethodPost, path, nil)
+			h := &GatewayHandler{}
+			fe := &service.UpstreamFailoverError{StatusCode: 502, Reason: service.InvalidStructuredReply,
+				ResponseBody: []byte(`{"error":{"type":"api_error","code":"invalid_structured_reply","message":"private fixture"}}`)}
+			switch path {
+			case "/v1/responses":
+				h.handleResponsesFailoverExhausted(c, fe, started)
+			case "/v1/chat/completions":
+				h.handleCCFailoverExhausted(c, fe, started)
+			default:
+				if started {
+					_, err := c.Writer.Write([]byte(partialMessageStartSSE))
+					require.NoError(t, err)
+				}
+				h.handleFailoverExhausted(c, fe, service.PlatformAnthropic, started)
+			}
+			if started {
+				require.Equal(t, 200, w.Code)
+				require.Equal(t, 1, strings.Count(w.Body.String(), `"type":"error"`))
+			} else {
+				require.Equal(t, 502, w.Code)
+			}
+			require.Contains(t, w.Body.String(), invalidReplyMessage)
+			if path == "/v1/messages" {
+				require.Contains(t, w.Body.String(), "invalid_structured_reply")
+			}
+			require.NotContains(t, w.Body.String(), "private fixture")
+			require.NotContains(t, w.Body.String(), "forbidden")
+		}
+	}
+}
+
 // partialMessageStartSSE 模拟 handleStreamingResponse 已写入的首批 SSE 事件。
 const partialMessageStartSSE = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_01\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[],\"model\":\"claude-sonnet-4-5\",\"stop_reason\":null,\"stop_sequence\":null,\"usage\":{\"input_tokens\":10,\"output_tokens\":1}}}\n\n" +
 	"event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n"

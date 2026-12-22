@@ -182,6 +182,9 @@ func (s *GatewayService) ForwardAsChatCompletions(
 		upstreamMsg = sanitizeUpstreamErrorMessage(upstreamMsg)
 
 		safeguardHit := MarkClaudeSafeguardError(c, claudeAccountPlatform(account), resp.StatusCode, respBody, nil)
+		if invalid := invalidMessagesReply(resp.StatusCode, respBody); !safeguardHit && invalid != nil {
+			return nil, invalid
+		}
 
 		// Apply account policies even for statuses outside the default failover list.
 		shouldDisable := false
