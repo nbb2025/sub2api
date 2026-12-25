@@ -234,14 +234,15 @@ func (h *PaymentHandler) GetLimits(c *gin.Context) {
 
 // CreateOrderRequest is the request body for creating a payment order.
 type CreateOrderRequest struct {
-	Amount            float64 `json:"amount"`
-	PaymentType       string  `json:"payment_type" binding:"required"`
-	OpenID            string  `json:"openid"`
-	WechatResumeToken string  `json:"wechat_resume_token"`
-	ReturnURL         string  `json:"return_url"`
-	PaymentSource     string  `json:"payment_source"`
-	OrderType         string  `json:"order_type"`
-	PlanID            int64   `json:"plan_id"`
+	Team              *service.RechargeSelection `json:"team,omitempty"`
+	Amount            float64                    `json:"amount"`
+	PaymentType       string                     `json:"payment_type" binding:"required"`
+	OpenID            string                     `json:"openid"`
+	WechatResumeToken string                     `json:"wechat_resume_token"`
+	ReturnURL         string                     `json:"return_url"`
+	PaymentSource     string                     `json:"payment_source"`
+	OrderType         string                     `json:"order_type"`
+	PlanID            int64                      `json:"plan_id"`
 	// IsMobile lets the frontend declare its mobile status directly. When
 	// nil we fall back to User-Agent heuristics (which miss iPadOS / some
 	// embedded browsers that strip the "Mobile" keyword).
@@ -251,6 +252,15 @@ type CreateOrderRequest struct {
 // CreateOrder creates a new payment order.
 // POST /api/v1/payment/orders
 func (h *PaymentHandler) CreateOrder(c *gin.Context) {
+	h.createOrder(c, false)
+}
+
+// Require explicit team checkout. Ordinary payments can never open or join a group.
+func (h *PaymentHandler) CreateTeamOrder(c *gin.Context) {
+	h.createOrder(c, true)
+}
+
+func (h *PaymentHandler) createOrder(c *gin.Context, team bool) {
 	subject, ok := requireAuth(c)
 	if !ok {
 		return
@@ -259,6 +269,10 @@ func (h *PaymentHandler) CreateOrder(c *gin.Context) {
 	var req CreateOrderRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
 		response.BadRequest(c, "Invalid request: "+err.Error())
+		return
+	}
+	if (req.Team != nil) != team {
+		response.BadRequest(c, "Missing or unexpected team selection")
 		return
 	}
 	if strings.TrimSpace(req.WechatResumeToken) != "" {
@@ -279,6 +293,7 @@ func (h *PaymentHandler) CreateOrder(c *gin.Context) {
 	}
 	result, err := h.paymentService.CreateOrder(c.Request.Context(), service.CreateOrderRequest{
 		UserID:          subject.UserID,
+		Team:            req.Team,
 		Amount:          req.Amount,
 		PaymentType:     req.PaymentType,
 		OpenID:          req.OpenID,

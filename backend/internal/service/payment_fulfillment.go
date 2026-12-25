@@ -184,7 +184,12 @@ func (s *PaymentService) toPaid(ctx context.Context, o *dbent.PaymentOrder, trad
 	// cashier open after our local expiry, so late payments are normal.
 	c, err := s.entClient.PaymentOrder.Update().Where(
 		paymentorder.IDEQ(o.ID),
-		paymentorder.StatusIn(OrderStatusPending, OrderStatusCancelled, OrderStatusExpired),
+		paymentorder.Or(
+			paymentorder.StatusIn(OrderStatusPending, OrderStatusCancelled, OrderStatusExpired),
+			// A provider creation error may precede a verified payment.
+			// Record the payment time and trade number before fulfillment.
+			paymentorder.And(paymentorder.StatusEQ(OrderStatusFailed), paymentorder.PaidAtIsNil()),
+		),
 	).SetStatus(OrderStatusPaid).SetPayAmount(paid).SetPaymentTradeNo(tradeNo).SetPaidAt(now).ClearFailedAt().ClearFailedReason().Save(ctx)
 	if err != nil {
 		return fmt.Errorf("update to PAID: %w", err)
@@ -192,7 +197,7 @@ func (s *PaymentService) toPaid(ctx context.Context, o *dbent.PaymentOrder, trad
 	if c == 0 {
 		return s.alreadyProcessed(ctx, o)
 	}
-	if previousStatus == OrderStatusCancelled || previousStatus == OrderStatusExpired {
+	if previousStatus == OrderStatusCancelled || previousStatus == OrderStatusExpired || previousStatus == OrderStatusFailed {
 		slog.Info("order recovered from webhook payment success",
 			"orderID", o.ID,
 			"previousStatus", previousStatus,
@@ -299,6 +304,9 @@ func (s *PaymentService) acquirePaymentFulfillmentLease(ctx context.Context, o *
 	if o == nil {
 		return nil, infraerrors.BadRequest("INVALID_STATUS", "nil payment order")
 	}
+	if o.Status == OrderStatusFailed && o.PaidAt == nil {
+		return nil, infraerrors.BadRequest("INVALID_STATUS", "unpaid order cannot be fulfilled")
+	}
 
 	now := time.Now().UTC().Truncate(time.Microsecond)
 	staleBefore := now.Add(-paymentFulfillmentLeaseDuration)
@@ -306,7 +314,8 @@ func (s *PaymentService) acquirePaymentFulfillmentLease(ctx context.Context, o *
 		Where(
 			paymentorder.IDEQ(o.ID),
 			paymentorder.Or(
-				paymentorder.StatusIn(OrderStatusPaid, OrderStatusFailed),
+				paymentorder.StatusEQ(OrderStatusPaid),
+				paymentorder.And(paymentorder.StatusEQ(OrderStatusFailed), paymentorder.PaidAtNotNil()),
 				paymentorder.And(
 					paymentorder.StatusEQ(OrderStatusRecharging),
 					paymentorder.UpdatedAtLTE(staleBefore),
@@ -460,6 +469,12 @@ func (s *PaymentService) markCompleted(ctx context.Context, o *dbent.PaymentOrde
 			return nil
 		}
 		return infraerrors.Conflict("CONFLICT", "fulfillment lease was lost before completion")
+	}
+	if o.OrderType == payment.OrderTypeBalance {
+		select {
+		case s.campaignWake <- struct{}{}:
+		default:
+		}
 	}
 	if !s.hasAuditLog(ctx, o.ID, auditAction) {
 		s.writeAuditLog(ctx, o.ID, auditAction, "system", map[string]any{

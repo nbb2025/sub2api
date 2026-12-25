@@ -69,20 +69,22 @@ func generateRandomString(n int) string {
 }
 
 type CreateOrderRequest struct {
-	UserID          int64
-	Amount          float64
-	PaymentType     string
-	OpenID          string
-	ClientIP        string
-	IsMobile        bool
-	IsWeChatBrowser bool
-	SrcHost         string
-	SrcURL          string
-	ReturnURL       string
-	PaymentSource   string
-	OrderType       string
-	PlanID          int64
-	Locale          string
+	Team             *RechargeSelection
+	campaignCurrency string
+	UserID           int64
+	Amount           float64
+	PaymentType      string
+	OpenID           string
+	ClientIP         string
+	IsMobile         bool
+	IsWeChatBrowser  bool
+	SrcHost          string
+	SrcURL           string
+	ReturnURL        string
+	PaymentSource    string
+	OrderType        string
+	PlanID           int64
+	Locale           string
 }
 
 type CreateOrderResponse struct {
@@ -186,6 +188,7 @@ type TopUsersByCurrency map[string][]TopUserStat
 // --- Service ---
 
 type PaymentService struct {
+	campaignWake             chan struct{}
 	providerMu               sync.Mutex
 	providersLoaded          bool
 	entClient                *dbent.Client
@@ -202,7 +205,7 @@ type PaymentService struct {
 }
 
 func NewPaymentService(entClient *dbent.Client, registry *payment.Registry, loadBalancer payment.LoadBalancer, redeemService *RedeemService, subscriptionSvc *SubscriptionService, configService *PaymentConfigService, userRepo UserRepository, groupRepo GroupRepository, affiliateService *AffiliateService) *PaymentService {
-	svc := &PaymentService{entClient: entClient, registry: registry, loadBalancer: newVisibleMethodLoadBalancer(loadBalancer, configService), redeemService: redeemService, subscriptionSvc: subscriptionSvc, configService: configService, userRepo: userRepo, groupRepo: groupRepo, affiliateService: affiliateService}
+	svc := &PaymentService{campaignWake: make(chan struct{}, 1), entClient: entClient, registry: registry, loadBalancer: newVisibleMethodLoadBalancer(loadBalancer, configService), redeemService: redeemService, subscriptionSvc: subscriptionSvc, configService: configService, userRepo: userRepo, groupRepo: groupRepo, affiliateService: affiliateService}
 	svc.resumeService = psNewPaymentResumeService(configService)
 	return svc
 }

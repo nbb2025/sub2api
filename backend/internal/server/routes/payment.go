@@ -43,6 +43,10 @@ func RegisterPaymentRoutes(
 	// 面板全局按用户限流
 	authenticated.Use(panelRateLimiter.Global())
 	{
+		authenticated.POST("/team-orders", paymentHandler.CreateTeamOrder)
+		authenticated.GET("/campaigns", paymentHandler.RechargeOverview)
+		authenticated.POST("/cards/:order/open", paymentHandler.OpenRechargeCard)
+		authenticated.POST("/teams/:code/share", paymentHandler.ShareRechargeTeam)
 		authenticated.GET("/config", paymentHandler.GetPaymentConfig)
 		authenticated.GET("/checkout-info", paymentHandler.GetCheckoutInfo)
 		authenticated.GET("/plans", paymentHandler.GetPlans)
@@ -70,6 +74,7 @@ func RegisterPaymentRoutes(
 	publicRateLimiter := ratelimit.NewRateLimiter(redisClient)
 	public := v1.Group("/payment/public")
 	{
+		public.GET("/teams/:code", publicRateLimiter.Limit("payment-public-team", 60, time.Minute), paymentHandler.PublicRechargeTeam)
 		public.POST("/orders/verify",
 			publicRateLimiter.Limit("payment-public-order-verify", publicOrderVerifyRateLimit, publicOrderVerifyRateLimitWindow),
 			paymentHandler.VerifyOrderPublic)
@@ -96,6 +101,9 @@ func RegisterPaymentRoutes(
 	adminGroup.Use(middleware.AdminComplianceGuard(settingService))
 	{
 		// Dashboard
+		adminGroup.GET("/campaigns", adminPaymentHandler.Campaigns)
+		adminGroup.POST("/campaigns", adminPaymentHandler.CreateCampaign)
+		adminGroup.PUT("/campaigns/:id/enabled", adminPaymentHandler.SetCampaignEnabled)
 		adminGroup.GET("/dashboard", adminPaymentHandler.GetDashboard)
 
 		// Config

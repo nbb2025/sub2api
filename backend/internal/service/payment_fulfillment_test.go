@@ -118,11 +118,15 @@ func (r *paymentFulfillmentAffiliateRepoStub) GetAffiliateByCode(context.Context
 	panic("unexpected GetAffiliateByCode call")
 }
 
+func (r *paymentFulfillmentAffiliateRepoStub) IsPermanentTeamInvite(context.Context, int64, int64) (bool, error) {
+	return false, nil
+}
+
 func (r *paymentFulfillmentAffiliateRepoStub) BindInviter(context.Context, int64, int64) (bool, error) {
 	panic("unexpected BindInviter call")
 }
 
-func (r *paymentFulfillmentAffiliateRepoStub) AccrueQuota(_ context.Context, inviterID, inviteeUserID int64, amount float64, freezeHours int, sourceOrderID *int64) (bool, error) {
+func (r *paymentFulfillmentAffiliateRepoStub) AccrueQuota(_ context.Context, inviterID, inviteeUserID int64, amount float64, freezeHours int, sourceOrderID *int64, _ float64) (float64, error) {
 	var sourceCopy *int64
 	if sourceOrderID != nil {
 		v := *sourceOrderID
@@ -135,11 +139,7 @@ func (r *paymentFulfillmentAffiliateRepoStub) AccrueQuota(_ context.Context, inv
 		freezeHours:   freezeHours,
 		sourceOrderID: sourceCopy,
 	})
-	return true, nil
-}
-
-func (r *paymentFulfillmentAffiliateRepoStub) GetAccruedRebateFromInvitee(context.Context, int64, int64) (float64, error) {
-	return 0, nil
+	return amount, nil
 }
 
 func (r *paymentFulfillmentAffiliateRepoStub) ThawFrozenQuota(context.Context, int64) (float64, error) {
@@ -1298,11 +1298,17 @@ var _ SettingRepository = (*paymentFulfillmentSettingRepoStub)(nil)
 // paid on EasyPay's still-open cashier, and the verified success callback
 // arrived six minutes after expiry. It was dropped and never credited.
 func TestPaymentNotificationRecoversOrderPaidLongAfterExpiry(t *testing.T) {
-	ctx := context.Background()
+	for _, state := range []string{OrderStatusExpired, OrderStatusFailed} {
+		t.Run(state, func(t *testing.T) { testVerifiedPaymentAfterCheckoutError(t, state) })
+	}
+}
+
+func testVerifiedPaymentAfterCheckoutError(t *testing.T, state string) {
+	ctx := t.Context()
 	client := newPaymentConfigServiceTestClient(t)
 	ensurePaymentAuditOrderActionUniqueIndex(t, ctx, client)
 	expiredAt := time.Now().Add(-6 * time.Minute)
-	order := createPaymentFulfillmentSubscriptionOrder(t, ctx, client, OrderStatusExpired, expiredAt)
+	order := createPaymentFulfillmentSubscriptionOrder(t, ctx, client, state, expiredAt)
 	order, err := client.PaymentOrder.UpdateOneID(order.ID).
 		SetOrderType(payment.OrderTypeBalance).
 		ClearPlanID().
@@ -1322,17 +1328,22 @@ func TestPaymentNotificationRecoversOrderPaidLongAfterExpiry(t *testing.T) {
 	redeemService := NewRedeemService(&paymentFulfillmentRedeemRepo{}, userRepo, nil, &paymentFulfillmentRedeemCacheStub{}, nil, client, nil, nil)
 	svc := &PaymentService{entClient: client, redeemService: redeemService, userRepo: userRepo}
 
-	err = svc.HandlePaymentNotification(ctx, &payment.PaymentNotification{
+	if state == OrderStatusFailed {
+		require.Error(t, svc.ExecuteBalanceFulfillment(ctx, order.ID))
+		require.Zero(t, credited)
+	}
+	notification := &payment.PaymentNotification{
 		TradeNo: "easypay-late-trade",
 		OrderID: order.OutTradeNo,
 		Amount:  order.PayAmount,
 		Status:  payment.NotificationStatusSuccess,
-	}, payment.TypeAlipay)
-	require.NoError(t, err)
-
+	}
+	require.NoError(t, svc.HandlePaymentNotification(ctx, notification, payment.TypeAlipay))
+	require.NoError(t, svc.HandlePaymentNotification(ctx, notification, payment.TypeAlipay))
 	require.InDelta(t, order.Amount, credited, 1e-8, "a verified payment must be credited however late it arrives")
 	reloaded, err := client.PaymentOrder.Get(ctx, order.ID)
 	require.NoError(t, err)
 	require.Equal(t, OrderStatusCompleted, reloaded.Status)
 	require.Equal(t, "easypay-late-trade", reloaded.PaymentTradeNo)
+	require.NotNil(t, reloaded.PaidAt)
 }

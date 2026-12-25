@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"math"
+	"net/http"
 	"net/url"
 	"strconv"
 	"strings"
@@ -25,6 +26,14 @@ import (
 func (s *PaymentService) CreateOrder(ctx context.Context, req CreateOrderRequest) (*CreateOrderResponse, error) {
 	if req.OrderType == "" {
 		req.OrderType = payment.OrderTypeBalance
+	}
+	if req.Team != nil {
+		if err := req.Team.validate(req); err != nil {
+			return nil, err
+		}
+		if !s.hasCampaignStorage() {
+			return nil, campaignConflict("拼团暂不可用")
+		}
 	}
 	if normalized := NormalizeVisibleMethod(req.PaymentType); normalized != "" {
 		req.PaymentType = normalized
@@ -67,6 +76,9 @@ func (s *PaymentService) CreateOrder(ctx context.Context, req CreateOrderRequest
 	if plan != nil {
 		orderAmount = plan.Price
 		limitAmount = plan.Price
+	} else if req.Team != nil {
+		// The reserved team price is rechecked under the campaign lock before commit.
+		orderAmount = float64(req.Team.Price.Credit) / 100
 	} else if req.OrderType == payment.OrderTypeBalance {
 		// 阈值按支付金额命中。赠金模式：到账 = 基数 + 赠送；折扣模式：到账 = 基数，实付基数按折扣减少。
 		quote := quoteRechargeBonus(cfg, req.Amount, methodCurrency)
@@ -98,6 +110,10 @@ func (s *PaymentService) CreateOrder(ctx context.Context, req CreateOrderRequest
 	if err := validateSelectedCreateOrderAmountCurrency(payAmountStr, sel); err != nil {
 		return nil, err
 	}
+	req.campaignCurrency = selectedCurrency
+	if req.Team != nil && (selectedCurrency != methodCurrency || req.Team.Total != rechargeCents(payAmount)) {
+		return nil, campaignConflict("支付金额已变化，请刷新后确认")
+	}
 	oauthResp, err := s.maybeBuildWeChatOAuthRequiredResponseForSelection(ctx, req, limitAmount, payAmount, feeRate, sel)
 	if err != nil {
 		return nil, err
@@ -109,14 +125,28 @@ func (s *PaymentService) CreateOrder(ctx context.Context, req CreateOrderRequest
 	if err != nil {
 		return nil, err
 	}
+	if req.Team != nil && req.Team.Action == "open" {
+		if err := s.prepareTeamInvite(ctx, order.ID, http.DefaultTransport); err != nil {
+			return nil, err
+		}
+	}
 	resp, err := s.invokeProvider(ctx, order, req, cfg, limitAmount, payAmountStr, payAmount, plan, sel)
 	if err != nil {
-		_, _ = s.entClient.PaymentOrder.UpdateOneID(order.ID).
-			SetStatus(OrderStatusFailed).
-			Save(ctx)
+		s.failUnpaidOrder(ctx, order.ID)
 		return nil, err
 	}
 	return resp, nil
+}
+
+// A provider timeout can race a successful payment notification. Never
+// demote an order that has moved beyond its initial unpaid state.
+func (s *PaymentService) failUnpaidOrder(ctx context.Context, id int64) {
+	cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+	defer cancel()
+	if _, err := s.entClient.PaymentOrder.Update().Where(paymentorder.IDEQ(id), paymentorder.StatusEQ(OrderStatusPending), paymentorder.PaidAtIsNil()).
+		SetStatus(OrderStatusFailed).Save(cleanup); err != nil {
+		slog.Warn("mark unpaid order failed", "order", id, "error", err)
+	}
 }
 
 func (s *PaymentService) validateOrderInput(ctx context.Context, req CreateOrderRequest, cfg *PaymentConfig) (*dbent.SubscriptionPlan, error) {
@@ -165,6 +195,14 @@ func (s *PaymentService) createOrderInTx(ctx context.Context, req CreateOrderReq
 		return nil, fmt.Errorf("begin transaction: %w", err)
 	}
 	defer func() { _ = tx.Rollback() }()
+	// A per-user row lock serializes the check + insert across payment
+	// instances. No external calls occur while this lock is held.
+	if s.hasCampaignStorage() {
+		var lockedID int64
+		if err := campaignRow(ctx, tx.Client(), "SELECT id FROM users WHERE id=$1 FOR NO KEY UPDATE", []any{req.UserID}, &lockedID); err != nil {
+			return nil, fmt.Errorf("lock payment user: %w", err)
+		}
+	}
 	if err := s.checkPendingLimit(ctx, tx, req.UserID, cfg.MaxPendingOrders); err != nil {
 		return nil, err
 	}
@@ -229,6 +267,11 @@ func (s *PaymentService) createOrderInTx(ctx context.Context, req CreateOrderReq
 	if err != nil {
 		return nil, fmt.Errorf("set recharge code: %w", err)
 	}
+	if s.hasCampaignStorage() {
+		if err = bindRecharge(ctx, tx.Client(), order, req, cfg.BalanceRechargeMultiplier, limitAmount); err != nil {
+			return nil, err
+		}
+	}
 	if err := tx.Commit(); err != nil {
 		return nil, fmt.Errorf("commit order transaction: %w", err)
 	}
@@ -254,7 +297,7 @@ func (s *PaymentService) checkPendingLimit(ctx context.Context, tx *dbent.Tx, us
 	if max <= 0 {
 		max = defaultMaxPendingOrders
 	}
-	c, err := tx.PaymentOrder.Query().Where(paymentorder.UserIDEQ(userID), paymentorder.StatusEQ(OrderStatusPending)).Count(ctx)
+	c, err := tx.PaymentOrder.Query().Where(paymentorder.UserIDEQ(userID), paymentorder.StatusEQ(OrderStatusPending), paymentorder.ExpiresAtGT(time.Now())).Count(ctx)
 	if err != nil {
 		return fmt.Errorf("count pending orders: %w", err)
 	}
@@ -338,7 +381,12 @@ func (s *PaymentService) checkDailyLimit(ctx context.Context, tx *dbent.Tx, user
 		return nil
 	}
 	ts := psStartOfDayUTC(time.Now())
-	orders, err := tx.PaymentOrder.Query().Where(paymentorder.UserIDEQ(userID), paymentorder.StatusIn(OrderStatusPaid, OrderStatusRecharging, OrderStatusCompleted), paymentorder.PaidAtGTE(ts)).All(ctx)
+	// An unexpired pending order reserves daily capacity until payment or release.
+	// Failed fulfillment still counts when money was received (paid_at set).
+	orders, err := tx.PaymentOrder.Query().Where(paymentorder.UserIDEQ(userID), paymentorder.Or(
+		paymentorder.And(paymentorder.StatusIn(OrderStatusPaid, OrderStatusRecharging, OrderStatusCompleted, OrderStatusFailed), paymentorder.PaidAtGTE(ts)),
+		paymentorder.And(paymentorder.StatusEQ(OrderStatusPending), paymentorder.ExpiresAtGT(time.Now())),
+	)).All(ctx)
 	if err != nil {
 		return fmt.Errorf("query daily usage: %w", err)
 	}
@@ -469,7 +517,10 @@ func (s *PaymentService) invokeProvider(ctx context.Context, order *dbent.Paymen
 		return nil, classifyCreatePaymentError(req, sel.ProviderKey, err)
 	}
 	sanitizeCreatePaymentResponseDetails(pr)
-	_, err = s.entClient.PaymentOrder.UpdateOneID(order.ID).
+	// Do not overwrite the callback's trade number or fulfillment lease if
+	// the provider sent the paid event before its create response arrived.
+	_, err = s.entClient.PaymentOrder.Update().Where(paymentorder.IDEQ(order.ID),
+		paymentorder.StatusEQ(OrderStatusPending), paymentorder.PaidAtIsNil()).
 		SetNillablePaymentTradeNo(psNilIfEmpty(pr.TradeNo)).
 		SetNillablePayURL(psNilIfEmpty(pr.PayURL)).
 		SetNillableQrCode(psNilIfEmpty(pr.QRCode)).

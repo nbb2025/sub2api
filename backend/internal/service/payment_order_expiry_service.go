@@ -58,6 +58,10 @@ func (s *PaymentOrderExpiryService) Start() {
 	if s == nil || s.paymentSvc == nil || s.interval <= 0 {
 		return
 	}
+	if s.paymentSvc.hasCampaignStorage() {
+		s.wg.Add(1)
+		go s.runCampaigns()
+	}
 	s.wg.Add(1)
 	go func() {
 		defer s.wg.Done()
