@@ -595,6 +595,18 @@ func isOfficialGrokVideoStatusDone(statusBody []byte) bool {
 	return strings.EqualFold(strings.TrimSpace(gjson.GetBytes(statusBody, "status").String()), "done")
 }
 
+// Both status and content can settle a video. An official completion may
+// omit its ID. If present, the ID that billing would select must agree with
+// the bound task. Keep the usual precedence for relays with several aliases.
+func validateGrokVideoSettlementID(body []byte, requestID string) error {
+	if IsGrokVideoStatusBillable(body) {
+		if id := extractGrokMediaVideoRequestID(body); id != "" && id != strings.TrimSpace(requestID) {
+			return fmt.Errorf("grok video status task ID mismatch")
+		}
+	}
+	return nil
+}
+
 // ExtractGrokVideoBillingFromStatusBody builds usage units from an official done status.
 // Field priority (official docs):
 //   - duration: video.duration (seconds)
@@ -786,6 +798,9 @@ func (s *OpenAIGatewayService) ForwardGrokMedia(
 			requestID,
 			grokMediaContentProxyURL(c, requestID),
 		)
+		if err := validateGrokVideoSettlementID(respBody, requestID); err != nil {
+			return nil, err
+		}
 	}
 	writeGrokMediaResponse(c, resp, respBody, s.responseHeaderFilter)
 	usage := grokMediaUsageFromResponse(endpoint, requestInfo, respBody)
@@ -884,6 +899,9 @@ func (s *OpenAIGatewayService) forwardGrokMediaVideoContent(
 		return nil, err
 	}
 
+	if err := validateGrokVideoSettlementID(statusBody, requestID); err != nil {
+		return nil, err
+	}
 	contentURL, err := grokMediaSignedVideoContentURL(statusBody, requestID)
 	if err != nil {
 		SetOpsLatencyMs(c, OpsUpstreamLatencyMsKey, time.Since(upstreamStart).Milliseconds())

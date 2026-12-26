@@ -342,3 +342,52 @@ func TestRewriteGrokMediaVideoContentURLsRewritesSignedVideoURL(t *testing.T) {
 	require.Equal(t, "8", gjson.GetBytes(rewritten, "video.duration").String())
 	require.Equal(t, "done", gjson.GetBytes(rewritten, "status").String())
 }
+
+func TestGrokVideoLookupKeepsTheOriginalBillingIdentity(t *testing.T) {
+	const output = `"status":"done","video":{"url":"https://vidgen.x.ai/signed.mp4","duration":8}`
+	for _, tc := range []struct {
+		name, body string
+		conflict   bool
+		units      int
+	}{
+		{"legacy relay lookup", `{"request_id":"relay-trace","status":"completed","video":{"url":"/v1/videos/task-1/content"}}`, false, 0},
+		{"no ID", `{` + output + `}`, false, 1},
+		{"same task", `{"task_id":"task-1",` + output + `}`, false, 1},
+		{"original with aliases", `{"request_id":"task-1","id":"iagent_grok_dGFzay0x","task_id":"iagent_grok_dGFzay0x",` + output + `}`, false, 1},
+		{"different asset under original", `{"request_id":"task-1","status":"done","video":{"id":"file","url":"https://vidgen.x.ai/signed.mp4"}}`, false, 1},
+		{"different request", `{"request_id":"trace-2",` + output + `}`, true, 0},
+		{"different nested task", `{"data":{"task_id":"other"},` + output + `}`, true, 0},
+		{"different billing asset", `{"status":"done","video":{"id":"file","url":"https://vidgen.x.ai/signed.mp4"}}`, true, 0},
+	} {
+		for _, endpoint := range []GrokMediaEndpoint{GrokMediaEndpointVideoStatus, GrokMediaEndpointVideoContent} {
+			t.Run(string(endpoint)+"/"+tc.name, func(t *testing.T) {
+				status := grokMediaContentStatusResponse(tc.body)
+				status.Header.Set("X-Request-Id", "http-trace")
+				upstream := &grokMediaContentUpstreamStub{responses: []*http.Response{status, {
+					StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"video/mp4"}}, Body: io.NopCloser(strings.NewReader("payload")),
+				}}}
+				svc := &OpenAIGatewayService{cfg: &config.Config{}, httpUpstream: upstream}
+				path := "/v1/videos/task-1"
+				if endpoint == GrokMediaEndpointVideoContent {
+					path += "/content"
+				}
+				c, w := grokMediaContentTestContext(http.MethodGet, path, nil)
+				result, err := svc.ForwardGrokMedia(t.Context(), c, grokMediaContentTestAccount(), endpoint, "task-1", nil, "")
+				if tc.conflict {
+					require.Error(t, err)
+					require.Nil(t, result)
+					require.False(t, c.Writer.Written())
+					require.Len(t, upstream.requests, 1)
+					return
+				}
+				require.NoError(t, err)
+				require.Equal(t, tc.units, result.VideoCount)
+				require.Equal(t, "task-1", firstNonEmpty(result.ResponseID, "task-1"))
+				require.Equal(t, http.StatusOK, w.Code)
+				if endpoint == GrokMediaEndpointVideoContent {
+					require.Equal(t, "payload", w.Body.String())
+				}
+			})
+		}
+	}
+}
