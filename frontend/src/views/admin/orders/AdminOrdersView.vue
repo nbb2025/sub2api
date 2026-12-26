@@ -36,12 +36,12 @@
             </button>
             <template v-if="row.status === 'REFUND_REQUESTED'">
               <span v-if="row.refund_amount" class="rounded-full bg-purple-100 px-1.5 py-0.5 text-xs font-medium text-purple-700 dark:bg-purple-900/30 dark:text-purple-300">{{ creditedAmountSymbol }}{{ row.refund_amount.toFixed(2) }}</span>
-              <button @click="openRefundDialog(row)" class="inline-flex items-center gap-1 rounded-md px-2 py-1 text-xs font-medium text-purple-600 hover:bg-purple-50 dark:text-purple-400 dark:hover:bg-purple-900/20">
+              <button :disabled="refundSubmittingIds.has(row.id)" @click="openRefundDialog(row)" class="inline-flex items-center gap-1 rounded-md px-2 py-1 text-xs font-medium text-purple-600 hover:bg-purple-50 dark:text-purple-400 dark:hover:bg-purple-900/20">
                 <Icon name="check" size="sm" />
                 {{ t('payment.admin.approveRefund') }}
               </button>
             </template>
-            <button v-else-if="row.status === 'REFUND_FAILED'" @click="openRefundDialog(row)" class="inline-flex items-center gap-1 rounded-md px-2 py-1 text-xs font-medium text-purple-600 hover:bg-purple-50 dark:text-purple-400 dark:hover:bg-purple-900/20">
+            <button v-else-if="row.status === 'REFUND_FAILED'" :disabled="refundSubmittingIds.has(row.id)" @click="openRefundDialog(row)" class="inline-flex items-center gap-1 rounded-md px-2 py-1 text-xs font-medium text-purple-600 hover:bg-purple-50 dark:text-purple-400 dark:hover:bg-purple-900/20">
               <Icon name="refresh" size="sm" />
               {{ t('payment.admin.retryRefund') }}
             </button>
@@ -49,7 +49,7 @@
               <Icon name="refresh" size="sm" :class="refundQueryingIds.has(row.id) ? 'animate-spin' : ''" />
               {{ t('payment.admin.queryRefundStatus') }}
             </button>
-            <button v-else-if="row.status === 'COMPLETED' || row.status === 'PARTIALLY_REFUNDED'" @click="openRefundDialog(row)" class="inline-flex items-center gap-1 rounded-md px-2 py-1 text-xs font-medium text-red-600 hover:bg-red-50 dark:text-red-400 dark:hover:bg-red-900/20">
+            <button v-else-if="row.status === 'COMPLETED' || row.status === 'PARTIALLY_REFUNDED'" :disabled="refundSubmittingIds.has(row.id)" @click="openRefundDialog(row)" class="inline-flex items-center gap-1 rounded-md px-2 py-1 text-xs font-medium text-red-600 hover:bg-red-50 dark:text-red-400 dark:hover:bg-red-900/20">
               <Icon name="dollar" size="sm" />
               {{ t('payment.admin.refund') }}
             </button>
@@ -111,15 +111,25 @@
       </div>
     </BaseDialog>
 
-    <AdminRefundDialog :show="showRefundDialog" :order="selectedOrder" :submitting="refundSubmitting" :require-force="refundRequireForce" :warning="refundWarning" @confirm="handleRefund" @cancel="closeRefundDialog" />
+    <AdminRefundDialog
+      :show="!!refundDialog"
+      :order="refundDialog?.order ?? null"
+      :submitting="!!refundDialog && refundSubmittingIds.has(refundDialog.order.id)"
+      :require-force="refundDialog?.requireForce"
+      :warning="refundDialog?.warning"
+      :legacy-review="refundDialog?.legacyReview"
+      @edit="resetRefundConfirmations"
+      @confirm="handleRefund"
+      @cancel="closeRefundDialog"
+    />
   </AppLayout>
 </template>
 
 <script setup lang="ts">
-import { ref, reactive, computed, onMounted } from 'vue'
+import { ref, reactive, computed, onMounted, onBeforeUnmount } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { useAppStore } from '@/stores/app'
-import { adminPaymentAPI } from '@/api/admin/payment'
+import { adminPaymentAPI, type RefundRequest } from '@/api/admin/payment'
 import { extractI18nErrorMessage } from '@/utils/apiError'
 import { formatOrderDateTime } from '@/components/payment/orderUtils'
 import type { PaymentOrder } from '@/types/payment'
@@ -151,10 +161,14 @@ const orderFilters = reactive({ status: '', payment_type: '', order_type: '' })
 const orderPagination = reactive({ page: 1, page_size: 20, total: 0 })
 const selectedOrder = ref<PaymentOrder | null>(null)
 const showDetailDialog = ref(false)
-const showRefundDialog = ref(false)
-const refundSubmitting = ref(false)
-const refundRequireForce = ref(false)
-const refundWarning = ref('')
+// The detail request can finish after another order opens for approval.
+const refundDialog = ref<{
+  order: PaymentOrder
+  requireForce?: boolean
+  warning?: string
+  legacyReview?: { id: string }
+} | null>(null)
+const refundSubmittingIds = ref(new Set<number>())
 const refundQueryingIds = ref(new Set<number>())
 const orderAuditLogs = ref<AuditLog[]>([])
 const creditedAmountSymbol = currencySymbol('USD')
@@ -238,50 +252,81 @@ async function handleRetryOrder(order: PaymentOrder) {
 }
 
 function openRefundDialog(order: PaymentOrder) {
-  selectedOrder.value = order
-  refundRequireForce.value = false
-  refundWarning.value = ''
-  showRefundDialog.value = true
+  if (!refundSubmittingIds.value.has(order.id)) refundDialog.value = { order }
+}
+
+function resetRefundConfirmations() {
+  const dialog = refundDialog.value
+  if (dialog && (dialog.legacyReview || dialog.requireForce || refundSubmittingIds.value.has(dialog.order.id))) {
+    refundDialog.value = { order: dialog.order }
+  }
 }
 
 function closeRefundDialog() {
-  showRefundDialog.value = false
-  refundRequireForce.value = false
-  refundWarning.value = ''
+  refundDialog.value = null
 }
+
+let disposed = false
+onBeforeUnmount(() => {
+  disposed = true
+  closeRefundDialog()
+})
 
 function isRefundPendingWarning(warning: string | undefined): boolean {
   return /pending|处理中|待/.test(String(warning || '').toLowerCase())
 }
 
-async function handleRefund(data: { amount: number; reason: string; deduct_balance: boolean; force: boolean }) {
-  if (!selectedOrder.value) return
-  refundSubmitting.value = true
+async function handleRefund(data: RefundRequest) {
+  const dialog = refundDialog.value
+  if (!dialog || refundSubmittingIds.value.has(dialog.order.id)) return
+  if (data.reviewed_failure_id !== dialog.legacyReview?.id || !!data.force !== !!dialog.requireForce) return
+  const { id } = dialog.order
+  refundSubmittingIds.value.add(id)
   try {
-    const res = await adminPaymentAPI.refundOrder(selectedOrder.value.id, { amount: data.amount, reason: data.reason, deduct_balance: data.deduct_balance, force: data.force })
-    if (res.data.success) {
+    const res = await adminPaymentAPI.refundOrder(id, data)
+    if (refundDialog.value !== dialog) return
+    const result = res.data
+    const reviewId = result.legacy_review_id
+    const legacy = result.warning_code === 'REFUND_LEGACY_REVIEW_REQUIRED'
+    if (
+      legacy && res.status === 200 && result.success === false &&
+      (result.require_force === undefined || result.require_force === false) &&
+      (result.warning === undefined || typeof result.warning === 'string') &&
+      typeof reviewId === 'string' && /^[1-9][0-9]*$/.test(reviewId)
+    ) {
+      // Every challenge needs fresh consent, even if the provider returns the same ID.
+      dialog.legacyReview = { id: reviewId }
+      return
+    }
+    if (legacy || reviewId !== undefined || result.warning_code === 'REFUND_REVIEW_REQUIRED') {
+      appStore.showError(t('payment.errors.REFUND_REVIEW_REQUIRED'))
+    } else if (result.success === true) {
       appStore.showSuccess(t('payment.admin.refundSuccess'))
-      closeRefundDialog()
-      loadOrders()
-      return
-    }
-    if (isRefundPendingWarning(res.data.warning)) {
+    } else if (result.success === false && isRefundPendingWarning(result.warning)) {
       appStore.showSuccess(t('payment.admin.refundPending'))
-      closeRefundDialog()
-      loadOrders()
+    } else if (
+      result.success === false && result.require_force === true &&
+      (!dialog.legacyReview || (!data.force && res.status === 200 && result.warning_code === undefined &&
+        (result.warning === undefined || typeof result.warning === 'string')))
+    ) {
+      // A separate balance check can follow review of the same, unchanged request.
+      dialog.requireForce = true
+      dialog.warning = result.warning || ''
       return
+    } else {
+      appStore.showError(result.warning || t('common.error'))
+      if (!dialog.legacyReview) return
     }
-    if (res.data.require_force) {
-      // Backend needs an explicit force confirmation (e.g. the user spent their
-      // balance after requesting the refund). Keep the dialog open and surface
-      // the force checkbox instead of dropping the admin back to the list.
-      refundRequireForce.value = true
-      refundWarning.value = res.data.warning || ''
-      return
-    }
-    appStore.showError(res.data.warning || t('common.error'))
-  } catch (err: unknown) { appStore.showError(extractI18nErrorMessage(err, t, 'payment.errors', t('common.error'))) }
-  finally { refundSubmitting.value = false }
+    closeRefundDialog()
+  } catch (err: unknown) {
+    if (refundDialog.value !== dialog) return
+    appStore.showError(extractI18nErrorMessage(err, t, 'payment.errors', t('common.error')))
+    if (dialog.legacyReview) closeRefundDialog()
+  } finally {
+    // Closing a dialog cannot cancel a submitted refund. Refresh before unlocking its row.
+    if (!disposed && refundDialog.value !== dialog) await loadOrders()
+    refundSubmittingIds.value.delete(id)
+  }
 }
 
 async function handleQueryRefund(order: PaymentOrder) {
@@ -290,6 +335,8 @@ async function handleQueryRefund(order: PaymentOrder) {
     const res = await adminPaymentAPI.queryRefund(order.id)
     if (res.data.success) {
       appStore.showSuccess(t('payment.admin.refundSuccess'))
+    } else if (res.data.warning_code === 'REFUND_REVIEW_REQUIRED') {
+      appStore.showError(t('payment.errors.REFUND_REVIEW_REQUIRED'))
     } else if (isRefundPendingWarning(res.data.warning)) {
       appStore.showSuccess(t('payment.admin.refundPending'))
     } else {

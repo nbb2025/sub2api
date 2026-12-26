@@ -60,9 +60,9 @@ func reserveCard(ctx context.Context, c *dbent.Client, o *dbent.PaymentOrder, cu
 }
 
 func (s *PaymentService) settleCards(ctx context.Context) error {
-	ids, err := campaignJSON[int64](ctx, s.entClient, `SELECT to_jsonb(k.order_id) FROM recharge_cards k JOIN payment_orders o ON o.id=k.order_id
-		WHERE k.state='pending' AND (o.status='COMPLETED' OR o.paid_at>k.hold_until OR
-		(o.paid_at IS NULL AND (o.status IN ('EXPIRED','FAILED','CANCELLED') OR k.hold_until<=now())))
+	ids, err := campaignJSON[int64](ctx, s.entClient, `SELECT to_jsonb(k.order_id) FROM recharge_cards k JOIN `+rechargeOrders+` o ON o.id=k.order_id
+		WHERE (k.state IN ('pending','ready') AND o.refunded) OR (k.state='pending' AND (o.eligible OR o.paid_at>k.hold_until OR
+		(o.paid_at IS NULL AND (o.status IN ('EXPIRED','FAILED','CANCELLED') OR k.hold_until<=now()))))
 		ORDER BY o.paid_at,k.order_id LIMIT 200`)
 	if err != nil {
 		return err
@@ -84,27 +84,35 @@ func (s *PaymentService) settleCard(ctx context.Context, order int64) error {
 	c := tx.Client()
 	var campaign, owner int64
 	var paid bool
-	err = campaignRow(ctx, c, `SELECT k.campaign_id,k.user_id,coalesce(o.status='COMPLETED' AND o.paid_at<=k.hold_until AND o.order_type='balance',false)
-		FROM recharge_cards k JOIN payment_orders o ON o.id=k.order_id AND o.user_id=k.user_id
-		WHERE k.order_id=$1 AND k.state='pending' FOR UPDATE OF k`, []any{order}, &campaign, &owner, &paid)
+	err = campaignRow(ctx, c, `SELECT k.campaign_id,k.user_id,coalesce(o.eligible AND o.paid_at<=k.hold_until,false)
+		FROM recharge_cards k JOIN `+rechargeOrders+` o ON o.id=k.order_id AND o.user_id=k.user_id
+		WHERE k.order_id=$1 AND ((k.state='pending' AND (o.eligible OR o.paid_at>k.hold_until OR
+             (o.paid_at IS NULL AND (o.status IN ('EXPIRED','FAILED','CANCELLED') OR k.hold_until<=now())))) OR
+             (k.state IN ('pending','ready') AND o.refunded)) FOR UPDATE OF k FOR SHARE OF o`, []any{order}, &campaign, &owner, &paid)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil
 	}
 	if err != nil {
 		return err
 	}
+	if !paid {
+		if _, err = c.ExecContext(ctx, "UPDATE recharge_cards SET state='void',claim_until=NULL WHERE order_id=$1", order); err != nil {
+			return err
+		}
+		return tx.Commit()
+	}
 	r, _, err := lockedCampaign(ctx, c, campaign)
 	if err != nil {
 		return err
 	}
 	state := "void"
-	if paid && time.Now().Before(r.End) {
+	if time.Now().Before(r.End) {
 		if err = releaseReservations(ctx, c, campaign); err != nil {
 			return err
 		}
 		var total, mine int
 		if err = campaignRow(ctx, c, `SELECT count(*),count(*) FILTER(WHERE user_id=$2 AND state='ready')+
-            (SELECT count(*) FROM recharge_entries WHERE user_id=$2 AND campaign_id=$1 AND state<>'released') FROM recharge_cards
+            (SELECT count(*) FROM `+rechargeSeats+` entries WHERE user_id=$2 AND campaign_id=$1 AND state<>'released') FROM recharge_cards
 			WHERE campaign_id=$1 AND state IN ('ready','used')`, []any{campaign, owner}, &total, &mine); err != nil {
 			return err
 		}
@@ -127,7 +135,9 @@ func (s *PaymentService) OpenRechargeCard(ctx context.Context, uid, order int64)
 func (s *PaymentService) openRechargeCard(ctx context.Context, uid, order int64, transport http.RoundTripper) (string, error) {
 	var campaign int64
 	var token, code string
-	err := campaignRow(ctx, s.entClient, `SELECT campaign_id,token,coalesce(team_code,'') FROM recharge_cards WHERE order_id=$1 AND user_id=$2 AND state IN ('ready','used')`, []any{order, uid}, &campaign, &token, &code)
+	err := campaignRow(ctx, s.entClient, `SELECT k.campaign_id,k.token,coalesce(k.team_code,'') FROM recharge_cards k
+        JOIN `+rechargeOrders+` o ON o.id=k.order_id AND o.user_id=k.user_id
+        WHERE k.order_id=$1 AND k.user_id=$2 AND (k.state='used' OR (k.state='ready' AND o.eligible))`, []any{order, uid}, &campaign, &token, &code)
 	if errors.Is(err, sql.ErrNoRows) {
 		return "", campaignConflict("团卡不存在或已失效")
 	}
@@ -165,8 +175,8 @@ func (s *PaymentService) openRechargeCard(ctx context.Context, uid, order int64,
 	}
 	var count int
 	var active bool
-	err = campaignRow(ctx, c, `SELECT count(*),coalesce(bool_or(e.state='reserved' OR t.state IN ('opening','open')),false)
-		FROM recharge_entries e JOIN recharge_teams t ON t.code=e.team_code
+	err = campaignRow(ctx, c, `SELECT count(*),coalesce(bool_or(`+rechargeActiveSeat+`),false)
+		FROM `+rechargeSeats+` e JOIN recharge_teams t ON t.code=e.team_code
 		WHERE e.campaign_id=$1 AND e.user_id=$2 AND e.state<>'released'`, []any{campaign, uid}, &count, &active)
 	if err != nil {
 		return "", err
@@ -176,8 +186,8 @@ func (s *PaymentService) openRechargeCard(ctx context.Context, uid, order int64,
 	}
 	code = uuid.NewString()
 	res, err = c.ExecContext(ctx, `INSERT INTO recharge_teams(code,campaign_id,host_user_id,price,state,expires_at)
-		SELECT $1,k.campaign_id,k.user_id,k.price,'opening',$4 FROM recharge_cards k JOIN payment_orders o ON o.id=k.order_id
-		WHERE k.order_id=$2 AND k.user_id=$3 AND k.state='ready' AND o.user_id=$3 AND o.status='COMPLETED' AND o.paid_at<=k.hold_until`, code, order, uid, r.End)
+		SELECT $1,k.campaign_id,k.user_id,k.price,'opening',$4 FROM recharge_cards k JOIN `+rechargeOrders+` o ON o.id=k.order_id
+		WHERE k.order_id=$2 AND k.user_id=$3 AND k.state='ready' AND o.user_id=$3 AND o.eligible AND o.paid_at<=k.hold_until FOR UPDATE OF k FOR SHARE OF o`, code, order, uid, r.End)
 	if err != nil {
 		return "", err
 	}
@@ -188,7 +198,9 @@ func (s *PaymentService) openRechargeCard(ctx context.Context, uid, order int64,
 	// reporting. Never replace a pending draw or an existing team.
 	res, err = c.ExecContext(ctx, `INSERT INTO recharge_entries(order_id,campaign_id,user_id,team_code,state,hold_until)
 		VALUES($1,$2,$3,$4,'counted',$5)
-		ON CONFLICT(order_id) DO UPDATE SET team_code=$4,draw_campaign_id=recharge_entries.campaign_id,
+		ON CONFLICT(order_id) DO UPDATE SET team_code=$4,
+			draw_campaign_id=CASE WHEN recharge_entries.state='counted' THEN recharge_entries.campaign_id END,
+			draws=CASE WHEN recharge_entries.state='counted' THEN recharge_entries.draws ELSE 0 END,
 			campaign_id=$2,state='counted',hold_until=$5
 		WHERE recharge_entries.user_id=$3 AND recharge_entries.team_code IS NULL AND recharge_entries.state<>'reserved'`, order, campaign, uid, code, r.End)
 	if err != nil {

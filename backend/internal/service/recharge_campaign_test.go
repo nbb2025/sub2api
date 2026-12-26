@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -90,13 +91,21 @@ func TestRechargeWorkerContract(t *testing.T) {
 	if os.Getenv("RECHARGE_TEST_WORKER") != "1" {
 		return
 	}
+	// Concurrent release checks use their own ephemeral loopback port.
+	port := "43879"
+	if raw := os.Getenv("RECHARGE_TEST_WORKER_PORT"); raw != "" {
+		value, err := strconv.ParseUint(raw, 10, 16)
+		require.NoError(t, err)
+		require.Positive(t, value)
+		port = strconv.FormatUint(value, 10)
+	}
 	// Exercise the actual Node adapter on the loopback test port. The
 	// production transport is unchanged and requires HTTPS.
 	loopback := testLinkTransport(func(req *http.Request) (*http.Response, error) {
 		clone := req.Clone(req.Context())
 		clone.Host = cfg.host
 		clone.URL.Scheme = "http"
-		clone.URL.Host = "127.0.0.1:43879"
+		clone.URL.Host = "127.0.0.1:" + port
 		transport := &http.Transport{DisableKeepAlives: true}
 		return transport.RoundTrip(clone)
 	})
@@ -125,6 +134,11 @@ func (u *campaignUsers) AdjustBalance(ctx context.Context, uid int64, delta floa
 	return BalanceChange{}, err
 }
 
+func (u *campaignUsers) UpdateBalance(ctx context.Context, uid int64, delta float64) error {
+	_, err := u.AdjustBalance(ctx, uid, delta)
+	return err
+}
+
 // Opt in with an isolated local Unix socket. No remote DSNs, real users or payment providers.
 func TestRechargePostgres(t *testing.T) {
 	dir := os.Getenv("RECHARGE_TEST_SOCKET")
@@ -151,7 +165,7 @@ func TestRechargePostgres(t *testing.T) {
 	exec(`CREATE TABLE users(id bigint PRIMARY KEY,balance decimal(20,2) DEFAULT 0,status text DEFAULT 'active',deleted_at timestamptz);
     INSERT INTO users(id) VALUES(1),(2),(3),(4),(5);
     CREATE TABLE payment_provider_instances(id bigint PRIMARY KEY,provider_key varchar(30))`)
-	for _, file := range []string{"092_payment_orders.sql", "102_add_out_trade_no_to_payment_orders.sql", "112_add_payment_order_provider_key_snapshot.sql", "117_add_payment_order_provider_snapshot.sql", "241_add_payment_order_bonus_amount.sql"} {
+	for _, file := range []string{"092_payment_orders.sql", "093_payment_audit_logs.sql", "102_add_out_trade_no_to_payment_orders.sql", "112_add_payment_order_provider_key_snapshot.sql", "117_add_payment_order_provider_snapshot.sql", "241_add_payment_order_bonus_amount.sql"} {
 		ddl, err := migrations.FS.ReadFile(file)
 		require.NoError(t, err)
 		exec(string(ddl))
@@ -746,6 +760,352 @@ func TestRechargePostgres(t *testing.T) {
 	require.Positive(t, successes)
 	require.Equal(t, 1, scalar(fmt.Sprintf("SELECT count(*) FROM recharge_teams WHERE campaign_id=%d", concurrentID)))
 	require.Equal(t, 1, scalar("SELECT count(*) FROM recharge_cards WHERE order_id BETWEEN 113 AND 116 AND state='used'"))
+
+	// A draw can close before the payment deadline of a concurrent card offer.
+	// Activating a valid card must not count that expired draw as a paid entry.
+	require.NoError(t, s.EnableCampaign(ctx, concurrentID, false))
+	exec("INSERT INTO users(id) VALUES(17)")
+	lateCard := add(concurrent)
+	require.NoError(t, order(117, 17, nil))
+	exec("UPDATE recharge_entries SET hold_until=now()-interval '1 second' WHERE order_id=117")
+	pay(117)
+	sweep()
+	require.Equal(t, 1, scalar("SELECT count(*) FROM recharge_entries WHERE order_id=117 AND state='released' AND draws>0"))
+	_, err = s.openRechargeCard(ctx, 17, 117, transport)
+	require.NoError(t, err)
+	require.Equal(t, 1, scalar(fmt.Sprintf("SELECT count(*) FROM recharge_entries WHERE order_id=117 AND campaign_id=%d AND state='counted' AND draws=0 AND draw_campaign_id IS NULL", lateCard)))
+	require.Zero(t, scalar("SELECT count(*) FROM recharge_rewards WHERE order_id=117 AND slot>0"))
+	// A final full refund is different from a request or a failed attempt.
+	// Exercise only local payment state transitions, without a gateway.
+	exec("INSERT INTO users(id) SELECT generate_series(18,35)")
+	require.NoError(t, s.EnableCampaign(ctx, replacement, false))
+	require.NoError(t, s.EnableCampaign(ctx, lateCard, false))
+	confirmedRefund := func(n int64) {
+		t.Helper()
+		o, e := c.PaymentOrder.Get(ctx, n)
+		require.NoError(t, e)
+		_, e = s.finishRefund(ctx, &RefundPlan{OrderID: n, Order: o, RefundAmount: o.Amount}, &payment.RefundResponse{Status: payment.ProviderStatusSuccess})
+		require.NoError(t, e)
+	}
+	// Hold this order until the worker reaches it. A stale snapshot must not
+	// allow a credit or a win after the refund commits.
+	raceRefund := func(n int64, run func() error) {
+		t.Helper()
+		tx, e := c.Tx(ctx)
+		require.NoError(t, e)
+		defer func() { _ = tx.Rollback() }()
+		var pid int
+		require.NoError(t, campaignRow(ctx, tx.Client(), `UPDATE payment_orders SET status='REFUNDED',refund_amount=amount,refund_at=now() WHERE id=$1 RETURNING pg_backend_pid()`, []any{n}, &pid))
+		done := make(chan error, 1)
+		go func() { done <- run() }()
+		require.Eventually(t, func() bool {
+			var waiting bool
+			return campaignRow(ctx, c, `SELECT EXISTS(SELECT FROM pg_stat_activity WHERE datname=current_database() AND $1=ANY(pg_blocking_pids(pid)))`, []any{pid}, &waiting) == nil && waiting
+		}, 5*time.Second, 20*time.Millisecond)
+		require.NoError(t, tx.Commit())
+		require.NoError(t, <-done)
+	}
+	draw.Limit = 1
+	draw.Prizes = []RechargePrize{{Cents: 100, Count: 20}}
+	drawAgain := add(draw)
+	require.NoError(t, order(118, 18, nil))
+	pay(118)
+	_, err = s.settleRecharge(ctx, drawAgain)
+	require.NoError(t, err)
+	raceRefund(118, func() error { return s.creditRecharge(ctx, rechargeCredit{Order: 118, Slot: 1}) })
+	sweep()
+	require.Zero(t, scalar("SELECT balance::int FROM users WHERE id=18"))
+	require.Equal(t, 1, scalar("SELECT count(*) FROM recharge_rewards WHERE order_id=118 AND credited_at IS NULL"))
+	// The prize already consumed stock. It is not a pending payout.
+	admin, err = s.AdminCampaigns(ctx)
+	require.NoError(t, err)
+	require.NotEmpty(t, admin)
+	var tally struct {
+		ID                       int64
+		Draws, Pending, Credited int
+	}
+	require.NoError(t, json.Unmarshal(admin[0], &tally))
+	require.Equal(t, drawAgain, tally.ID)
+	require.Zero(t, tally.Pending)
+	require.Zero(t, tally.Credited)
+	require.Equal(t, 1, tally.Draws)
+	require.NoError(t, order(119, 19, nil))
+	pay(119)
+	sweep()
+	confirmedRefund(119)
+	sweep()
+	require.Equal(t, 1, scalar("SELECT balance::int FROM users WHERE id=19"), "posted awards are immutable")
+
+	// A proven decline and a successfully restored hold may resume. The same
+	// terminal status with an unknown result or a rollback failure may not.
+	for _, tc := range []struct {
+		uid            int64
+		status         string
+		rollbackFailed bool
+		credited       int
+	}{
+		{20, payment.ProviderStatusFailed, false, 1},
+		{21, "unknown", false, 0},
+		{22, payment.ProviderStatusFailed, true, 0},
+	} {
+		n := tc.uid + 100
+		require.NoError(t, order(n, tc.uid, nil))
+		pay(n)
+		exec("UPDATE payment_orders SET status='REFUND_PENDING',refund_amount=amount WHERE id=$1", n)
+		sweep()
+		o, e := c.PaymentOrder.Get(ctx, n)
+		require.NoError(t, e)
+		plan := &RefundPlan{OrderID: n, Order: o, RefundAmount: o.Amount, deductionHeld: true, DeductionType: payment.DeductionTypeBalance, BalanceToDeduct: o.Amount}
+		repo.fail = tc.rollbackFailed
+		_, e = s.finalizeRefundFailed(ctx, plan, validateRefundProviderResponse(&payment.RefundResponse{Status: tc.status}))
+		repo.fail = false
+		require.NoError(t, e)
+		sweep()
+		sweep()
+		require.Equal(t, tc.credited, scalar(fmt.Sprintf("SELECT count(*) FROM recharge_rewards WHERE order_id=%d AND credited_at IS NOT NULL", n)))
+	}
+	// A subsequent failed retry can restore COMPLETED even when a previous
+	// result was unknown (121) or its deduction was never returned (122).
+	exec("UPDATE payment_orders SET status='COMPLETED' WHERE id IN (121,122)")
+	sweep()
+	sweep()
+	require.Zero(t, scalar("SELECT count(*) FROM recharge_rewards WHERE order_id IN (121,122)"))
+	// An unknown gateway reply and an unavailable audit log must not
+	// revive a prize between the balance rollback and the next sweep.
+	require.NoError(t, order(160, 30, nil))
+	pay(160)
+	_, err = s.settleRecharge(ctx, drawAgain)
+	require.NoError(t, err)
+	uncertainOrder, err := c.PaymentOrder.Get(ctx, 160)
+	require.NoError(t, err)
+	exec("UPDATE payment_orders SET status='REFUNDING' WHERE id=160")
+	exec(`CREATE FUNCTION reject_unknown_result() RETURNS trigger LANGUAGE plpgsql AS $$
+		BEGIN RAISE EXCEPTION 'audit unavailable'; END $$;
+		CREATE TRIGGER reject_unknown BEFORE INSERT ON payment_audit_logs
+		FOR EACH ROW WHEN (NEW.action='REFUND_RESULT_UNKNOWN') EXECUTE FUNCTION reject_unknown_result()`)
+	_, err = s.finishRefund(ctx, &RefundPlan{OrderID: 160, Order: uncertainOrder}, nil)
+	require.Error(t, err)
+	exec("DROP TRIGGER reject_unknown ON payment_audit_logs")
+	sweep()
+	sweep()
+	require.Equal(t, 1, scalar("SELECT count(*) FROM payment_orders WHERE id=160 AND status='COMPLETED' AND failed_at IS NOT NULL"))
+	require.Equal(t, 1, scalar("SELECT count(*) FROM recharge_rewards WHERE order_id=160 AND credited_at IS NULL"))
+	require.Zero(t, scalar("SELECT balance::int FROM users WHERE id=30"))
+	require.NoError(t, s.EnableCampaign(ctx, drawAgain, false))
+	newCard := add(concurrent)
+	for _, n := range []int64{123, 124, 125} {
+		require.NoError(t, order(n, n-100, nil))
+		pay(n)
+		if n == 124 {
+			sweep()
+		}
+		if n != 125 {
+			confirmedRefund(n)
+		}
+		sweep()
+	}
+	require.Equal(t, 2, scalar("SELECT count(*) FROM recharge_cards WHERE order_id IN (123,124) AND state='void'"))
+	require.Equal(t, 1, scalar("SELECT count(*) FROM recharge_cards WHERE order_id=125 AND state='ready'"))
+	require.NoError(t, s.EnableCampaign(ctx, newCard, false))
+
+	// A guest already paid when the host refunded. Their invitation can
+	// refill the seat without paying a departed host or rerolling a prize.
+	g := exampleRecharge()
+	g.Leader = true
+	g.Report = true
+	groupID := add(g)
+	pick = RechargeSelection{Campaign: groupID, Action: "open", Price: g.quote(.2)}
+	require.NoError(t, order(126, 26, &pick))
+	pay(126)
+	confirmedRefund(126)
+	sweep()
+	require.Equal(t, 1, scalar("SELECT count(*) FROM recharge_entries WHERE order_id=126 AND state='released'"))
+	require.NoError(t, order(127, 27, &pick))
+	pay(127)
+	sweep()
+	var teamCode string
+	require.NoError(t, campaignRow(ctx, c, "SELECT team_code FROM recharge_entries WHERE order_id=127", nil, &teamCode))
+	hostToken := inviteFor(teamCode, 27)
+	pick.Action = "join"
+	pick.Code = hostToken
+	require.NoError(t, order(128, 28, &pick))
+	pay(128)
+	raceRefund(127, func() error { _, e := s.settleRecharge(ctx, groupID); return e })
+	sweep()
+	_, err = s.PublicRechargeTeam(ctx, hostToken)
+	require.Error(t, err)
+	require.Zero(t, scalar("SELECT count(*) FROM recharge_rewards WHERE order_id IN (127,128)"))
+	pick.Code = inviteFor(teamCode, 28)
+	active, err := s.PublicRechargeTeam(ctx, pick.Code)
+	require.NoError(t, err)
+	require.True(t, active.Available)
+	require.Equal(t, 1, active.Paid)
+	require.NoError(t, order(129, 29, &pick))
+	pay(129)
+	for _, e := range runTogether(func() error { return s.reconcileCampaigns(ctx) }) {
+		require.NoError(t, e)
+	}
+	require.Zero(t, scalar("SELECT count(*) FROM recharge_rewards WHERE order_id=127"))
+	require.Equal(t, 2, scalar("SELECT count(*) FROM recharge_rewards WHERE order_id IN (128,129) AND cents=200 AND credited_at IS NOT NULL"))
+
+	for _, afterPayout := range []bool{false, true} {
+		if afterPayout {
+			confirmedRefund(129)
+			sweep()
+		}
+		reported, e := s.PublicRechargeTeam(ctx, pick.Code)
+		require.NoError(t, e)
+		require.Equal(t, 2, reported.Paid)
+		require.Equal(t, int64(400), reported.ReportTotal)
+		require.Zero(t, reported.LeaderRoll)
+	}
+
+	// A member pending at the final payment holds a seat, not a settled
+	// vote. Original payment times govern the award even after expiry.
+	exec("INSERT INTO users(id) SELECT generate_series(36,52)")
+	waitGroup := exampleRecharge()
+	waitGroup.Limit = 2
+	waitGroup.Report = true
+	waitGroup.SprintMinutes = 15
+	waitGroup.Start = time.Now().Add(-48 * time.Hour)
+	waitingID := add(waitGroup)
+	opening := RechargeSelection{Campaign: waitingID, Action: "open", Price: waitGroup.quote(.2)}
+	require.NoError(t, order(130, 36, &opening))
+	pay(130)
+	sweep()
+	codeFor := func(id int64) string {
+		t.Helper()
+		var code string
+		require.NoError(t, campaignRow(ctx, c, "SELECT team_code FROM recharge_entries WHERE order_id=$1", []any{id}, &code))
+		return code
+	}
+	guardedCode := codeFor(130)
+	reserving := opening
+	reserving.Action = "join"
+	reserving.Code = inviteFor(guardedCode, 36)
+	require.NoError(t, order(131, 37, &reserving))
+	exec("UPDATE payment_orders SET status='REFUND_PENDING',refund_amount=amount WHERE id=130")
+	pay(131)
+	sweep()
+	sweep()
+	require.Zero(t, scalar("SELECT count(*) FROM recharge_rewards WHERE order_id IN (130,131)"))
+	guestToken := inviteFor(guardedCode, 37)
+	beforeDecision, e := s.PublicRechargeTeam(ctx, guestToken)
+	require.NoError(t, e)
+	require.Equal(t, "open", beforeDecision.State)
+	require.Equal(t, 1, beforeDecision.Paid)
+	require.Equal(t, 1, beforeDecision.Reserved)
+	require.False(t, beforeDecision.Available)
+	reserving.Code = guestToken
+	require.Error(t, order(132, 38, &reserving), "cannot take a provisional seat")
+	require.Error(t, order(132, 37, &opening), "one active team per user")
+	exec("UPDATE payment_orders SET paid_at=paid_at-interval '25 hours' WHERE id IN (130,131)")
+	exec("UPDATE recharge_teams SET expires_at=expires_at-interval '25 hours',sprint_until=sprint_until-interval '25 hours' WHERE code=$1", guardedCode)
+	sweep()
+	sweep()
+	expiredView, e := s.RechargeOverview(ctx, 37)
+	require.NoError(t, e)
+	require.Len(t, expiredView.Mine, 1)
+	require.Equal(t, "expired", expiredView.Mine[0].State)
+	require.Error(t, order(132, 38, &reserving), "a late payment cannot take the seat")
+	require.NoError(t, order(132, 37, &opening), "after expiry a member may use a second participation")
+	pay(132)
+	sweep()
+	require.Error(t, order(133, 38, &opening), "a possible late award must still obey total capacity")
+	pendingOrder, e := c.PaymentOrder.Get(ctx, 130)
+	require.NoError(t, e)
+	_, e = s.finalizeRefundFailed(ctx, &RefundPlan{OrderID: 130, Order: pendingOrder, RefundAmount: pendingOrder.Amount, deductionHeld: true, DeductionType: payment.DeductionTypeBalance, BalanceToDeduct: pendingOrder.Amount}, errRefundExplicitlyDeclined)
+	require.NoError(t, e)
+	for _, e := range runTogether(func() error { return s.reconcileCampaigns(ctx) }) {
+		require.NoError(t, e)
+	}
+	sweep()
+	settledView, e := s.PublicRechargeTeam(ctx, guestToken)
+	require.NoError(t, e)
+	require.Equal(t, "won", settledView.State)
+	require.Equal(t, 2, settledView.Paid)
+	require.Zero(t, settledView.Reserved)
+	require.True(t, settledView.SprintWon)
+	require.Equal(t, int64(800), settledView.ReportTotal)
+	require.Equal(t, 2, scalar("SELECT count(*) FROM recharge_rewards WHERE order_id IN (130,131) AND credited_at IS NOT NULL AND cents=400"))
+	require.Equal(t, 4, scalar("SELECT balance::int FROM users WHERE id=37"))
+	exec("UPDATE recharge_teams SET expires_at=now()-interval '1 second' WHERE code=$1", codeFor(132))
+	sweep()
+	require.Error(t, order(133, 37, &opening), "an expired paid group consumes its participation")
+	require.NoError(t, order(133, 38, &opening), "a different member can use the free slot")
+	admin, e = s.AdminCampaigns(ctx)
+	require.NoError(t, e)
+	require.NotEmpty(t, admin)
+	var teamTally struct {
+		ID                           int64
+		Paid, Won, Credited, Pending int
+	}
+	require.NoError(t, json.Unmarshal(admin[0], &teamTally))
+	require.Equal(t, waitingID, teamTally.ID)
+	require.Equal(t, 3, teamTally.Paid)
+	require.Equal(t, 1, teamTally.Won)
+	require.Equal(t, 800, teamTally.Credited)
+	require.Zero(t, teamTally.Pending)
+
+	// A used card stays consumed. A departing host can be replaced by
+	// another paid member, but cannot reuse the card or take any bonus.
+	viaCard := exampleRecharge()
+	viaCard.CardRate = 100
+	viaCard.Capacity = 1
+	viaCard.Report = true
+	cardCampaign := add(viaCard)
+	require.NoError(t, order(134, 39, nil))
+	pay(134)
+	sweep()
+	usedCode, e := s.openRechargeCard(ctx, 39, 134, transport)
+	require.NoError(t, e)
+	cardJoin := RechargeSelection{Campaign: cardCampaign, Action: "join", Code: inviteFor(usedCode, 39), Price: viaCard.quote(.2)}
+	require.NoError(t, order(135, 40, &cardJoin))
+	exec("UPDATE payment_orders SET status='REFUND_PENDING',refund_amount=amount WHERE id=134")
+	pay(135)
+	sweep()
+	sweep()
+	require.Zero(t, scalar("SELECT count(*) FROM recharge_rewards WHERE order_id IN (134,135)"))
+	cardJoin.Code = inviteFor(usedCode, 40)
+	require.Error(t, order(136, 41, &cardJoin))
+	confirmedRefund(134)
+	sweep()
+	require.NoError(t, order(136, 41, &cardJoin))
+	pay(136)
+	for _, e := range runTogether(func() error { return s.reconcileCampaigns(ctx) }) {
+		require.NoError(t, e)
+	}
+	again, e := s.openRechargeCard(ctx, 39, 134, transport)
+	require.NoError(t, e)
+	require.Equal(t, usedCode, again)
+	require.Equal(t, 1, scalar("SELECT count(*) FROM recharge_cards WHERE order_id=134 AND state='used'"))
+	require.Zero(t, scalar("SELECT count(*) FROM recharge_rewards WHERE order_id=134"))
+	require.Equal(t, 2, scalar("SELECT count(*) FROM recharge_rewards WHERE order_id IN (135,136) AND credited_at IS NOT NULL"))
+	wonViaCard, e := s.PublicRechargeTeam(ctx, cardJoin.Code)
+	require.NoError(t, e)
+	require.Equal(t, 2, wonViaCard.Paid)
+	require.Equal(t, int64(400), wonViaCard.ReportTotal)
+
+	// Delayed fulfillment of a timely purchase still starts its own clock.
+	// Do not let that owner start a second active group while it is queued.
+	lag := exampleRecharge()
+	lag.Limit = 2
+	lag.Start = time.Now().Add(-24 * time.Hour)
+	lagID := add(lag)
+	delayed := RechargeSelection{Campaign: lagID, Action: "open", Price: lag.quote(.2)}
+	require.NoError(t, order(137, 42, &delayed))
+	pay(137)
+	exec("UPDATE payment_orders SET paid_at=paid_at-interval '2 hours',expires_at=expires_at-interval '2 hours' WHERE id=137")
+	exec("UPDATE recharge_entries SET hold_until=hold_until-interval '2 hours' WHERE order_id=137")
+	exec("UPDATE recharge_teams SET expires_at=expires_at-interval '2 hours' WHERE code=$1", codeFor(137))
+	require.Error(t, order(138, 42, &delayed), "an on-time purchase awaiting its first sweep must retain its opening")
+	sweep()
+	owner, e := s.RechargeOverview(ctx, 42)
+	require.NoError(t, e)
+	require.Len(t, owner.Mine, 1)
+	require.Equal(t, "open", owner.Mine[0].State)
+	require.True(t, owner.Mine[0].Expires.After(owner.ServerNow))
+
 }
 
 type testCampaignAffiliates struct {

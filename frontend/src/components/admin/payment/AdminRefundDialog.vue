@@ -53,6 +53,7 @@
           <input
             id="deduct-balance"
             v-model="form.deduct_balance"
+            :disabled="submitting"
             type="checkbox"
             class="h-4 w-4 rounded border-gray-300 text-primary-600 focus:ring-primary-500"
           />
@@ -98,6 +99,7 @@
           <span class="absolute left-3 top-1/2 -translate-y-1/2 text-gray-500">{{ creditedAmountSymbol }}</span>
           <input
             v-model.number="form.amount"
+            :disabled="submitting"
             type="number"
             step="0.01"
             min="0.01"
@@ -116,6 +118,7 @@
         <label class="input-label">{{ t('payment.admin.refundReason') }}</label>
         <textarea
           v-model="form.reason"
+          :disabled="submitting"
           rows="3"
           class="input"
           :placeholder="t('payment.admin.refundReasonPlaceholder')"
@@ -131,11 +134,30 @@
         {{ warning }}
       </div>
 
+      <div
+        v-if="legacyReview"
+        class="rounded-lg bg-amber-50 p-3 text-sm text-amber-800 dark:bg-amber-900/20 dark:text-amber-200"
+      >
+        <p id="legacy-refund-warning" role="alert">{{ t('payment.admin.legacyRefundWarning', { id: legacyReview.id }) }}</p>
+        <label class="mt-2 flex items-start gap-2 font-medium">
+          <input
+            id="legacy-refund-reviewed"
+            v-model="reviewed"
+            :disabled="submitting"
+            type="checkbox"
+            aria-describedby="legacy-refund-warning"
+            class="mt-0.5 h-4 w-4 shrink-0 rounded border-gray-300 text-primary-600 focus:ring-primary-500"
+          />
+          {{ t('payment.admin.legacyRefundChecked') }}
+        </label>
+      </div>
+
       <!-- Force Refund -->
       <div v-if="requireForce" class="flex items-center gap-2">
         <input
           id="force-refund"
           v-model="form.force"
+          :disabled="submitting"
           type="checkbox"
           class="h-4 w-4 rounded border-gray-300 text-red-600 focus:ring-red-500"
         />
@@ -153,7 +175,7 @@
         <button
           type="submit"
           form="refund-form"
-          :disabled="submitting || form.amount <= 0 || (requireForce && !form.force)"
+          :disabled="!canSubmit"
           class="rounded-md bg-red-600 px-4 py-2 text-sm font-medium text-white hover:bg-red-700 focus:outline-none focus:ring-2 focus:ring-red-500 focus:ring-offset-2 disabled:opacity-50 dark:focus:ring-offset-dark-800"
         >
           {{ submitting ? t('common.processing') : t('payment.admin.confirmRefund') }}
@@ -164,9 +186,10 @@
 </template>
 
 <script setup lang="ts">
-import { reactive, computed, watch } from 'vue'
+import { ref, reactive, computed, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import BaseDialog from '@/components/common/BaseDialog.vue'
+import type { RefundRequest } from '@/api/admin/payment'
 import type { PaymentOrder } from '@/types/payment'
 import { formatOrderDateTime } from '@/components/payment/orderUtils'
 import { currencySymbol } from '@/components/payment/currency'
@@ -179,11 +202,13 @@ const props = defineProps<{
   submitting?: boolean
   userBalance?: number | null
   requireForce?: boolean
+  legacyReview?: { id: string }
   warning?: string
 }>()
 
 const emit = defineEmits<{
-  (e: 'confirm', data: { amount: number; reason: string; deduct_balance: boolean; force: boolean }): void
+  (e: 'confirm', data: RefundRequest): void
+  (e: 'edit'): void
   (e: 'cancel'): void
 }>()
 
@@ -217,8 +242,16 @@ const balanceInsufficient = computed(() => {
   return props.userBalance < form.amount
 })
 
-watch(() => props.show, (val) => {
-  if (val && props.order) {
+const reviewed = ref(false)
+const canSubmit = computed(() =>
+  props.show && !!props.order && !props.submitting &&
+  Number.isFinite(form.amount) && form.amount > 0 && form.amount <= maxRefundable.value &&
+  (!props.requireForce || form.force) && (!props.legacyReview || reviewed.value)
+)
+
+watch([() => props.show, () => props.order?.id], () => {
+  reviewed.value = false
+  if (props.show && props.order) {
     // For REFUND_REQUESTED, pre-fill with the requested amount
     if (props.order.status === 'REFUND_REQUESTED' && props.order.refund_amount) {
       form.amount = props.order.refund_amount
@@ -229,15 +262,23 @@ watch(() => props.show, (val) => {
     form.deduct_balance = true
     form.force = false
   }
-})
+}, { immediate: true })
+
+watch(() => props.legacyReview, () => { reviewed.value = false })
+watch([() => form.amount, () => form.reason, () => form.deduct_balance], () => {
+  reviewed.value = false
+  form.force = false
+  emit('edit')
+}, { flush: 'sync' })
 
 function formatDateTime(dateStr: string): string {
   return formatOrderDateTime(dateStr)
 }
 
 function handleSubmit() {
-  if (form.amount <= 0 || form.amount > maxRefundable.value) return
-  if (props.requireForce && !form.force) return
-  emit('confirm', { ...form })
+  if (!canSubmit.value) return
+  const data: RefundRequest = { ...form }
+  if (props.legacyReview && reviewed.value) data.reviewed_failure_id = props.legacyReview.id
+  emit('confirm', data)
 }
 </script>

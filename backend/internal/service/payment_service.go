@@ -136,11 +136,23 @@ type RefundPlan struct {
 	SubscriptionID  int64
 	// deductionHeld 表示扣减已在进入 REFUND_PENDING 前执行并保留，终态收敛时不再重复扣减。
 	deductionHeld bool
+	// 只有旧版 pending 审计明确记录归还成功才为 true，缺失字段不能作凭据。
+	priorDeductionReturned bool
+	// 查询网关前捕获的 pending 审计 ID。0 表示旧订单当时没有记录。
+	pendingAuditID *int64
+	// 上次归还失败的金额与本次实际扣款分开，不自动重复归还。
+	carriedBalance  float64
+	explicitNoDebit bool
+	// Only the administrator refund endpoint can supply a legacy receipt.
+	reviewedFailureID      string
+	previousGatewayFailure int64
 }
 
 type RefundResult struct {
 	Success         bool    `json:"success"`
 	Warning         string  `json:"warning,omitempty"`
+	WarningCode     string  `json:"warning_code,omitempty"`
+	LegacyReviewID  string  `json:"legacy_review_id,omitempty"`
 	RequireForce    bool    `json:"require_force,omitempty"`
 	BalanceDeducted float64 `json:"balance_deducted,omitempty"`
 	SubDaysDeducted int     `json:"subscription_days_deducted,omitempty"`

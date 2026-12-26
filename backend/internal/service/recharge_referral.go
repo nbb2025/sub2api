@@ -27,8 +27,9 @@ func (s *AuthService) bindTeamSignup(ctx context.Context, uid int64, token strin
 	FROM recharge_team_links l JOIN recharge_teams t ON t.code=l.team_code
 	JOIN recharge_campaigns c ON c.id=t.campaign_id
 	JOIN recharge_entries e ON e.team_code=l.team_code AND e.user_id=l.user_id AND e.state='counted'
+	JOIN `+rechargeOrders+` o ON o.id=e.order_id AND o.user_id=e.user_id AND o.eligible
 	JOIN users u ON u.id=l.user_id AND u.deleted_at IS NULL AND u.status='active'
-    WHERE l.token=$1 AND l.short_url IS NOT NULL FOR SHARE OF c`, []any{token}, &inviter, &permanent)
+    WHERE l.token=$1 AND l.short_url IS NOT NULL FOR SHARE OF c,o`, []any{token}, &inviter, &permanent)
 	if errors.Is(err, sql.ErrNoRows) {
 		return ErrAffiliateCodeInvalid
 	}

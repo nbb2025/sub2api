@@ -34,11 +34,25 @@ func (s *PaymentService) settleRecharge(ctx context.Context, id int64) (bool, er
 	var code string
 	var draws int
 	err = campaignRow(ctx, c, `SELECT e.order_id,e.user_id,coalesce(e.team_code,''),e.draws
-        FROM recharge_entries e JOIN payment_orders o ON o.id=e.order_id AND o.user_id=e.user_id
-        WHERE e.campaign_id=$1 AND e.state='reserved' AND o.order_type='balance' AND o.status='COMPLETED'
-        AND o.paid_at<=e.hold_until ORDER BY o.paid_at,e.order_id LIMIT 1 FOR UPDATE OF e`, []any{id}, &order, &uid, &code, &draws)
+        FROM recharge_entries e JOIN `+rechargeOrders+` o ON o.id=e.order_id AND o.user_id=e.user_id
+        WHERE e.campaign_id=$1 AND e.state='reserved' AND (o.eligible OR (e.team_code IS NOT NULL AND o.funded))
+        AND o.paid_at<=e.hold_until ORDER BY o.paid_at,e.order_id LIMIT 1 FOR UPDATE OF e FOR SHARE OF o`, []any{id}, &order, &uid, &code, &draws)
 	if errors.Is(err, sql.ErrNoRows) {
-		return false, tx.Commit()
+		// A previously counted member may regain funding without a new
+		// payment. Recheck under the same locks used for new arrivals.
+		err = campaignRow(ctx, c, `SELECT t.code FROM recharge_teams t JOIN recharge_campaigns c ON c.id=t.campaign_id
+            WHERE t.campaign_id=$1 AND t.state='open' AND `+rechargeReadyTeam+`
+            ORDER BY t.created_at,t.code LIMIT 1`, []any{id}, &code)
+		if errors.Is(err, sql.ErrNoRows) {
+			return false, tx.Commit()
+		}
+		if err != nil {
+			return false, err
+		}
+		if err = advanceTeam(ctx, c, code, r); err != nil {
+			return false, err
+		}
+		return true, tx.Commit()
 	}
 	if err != nil {
 		return false, err
@@ -95,14 +109,20 @@ func advanceTeam(ctx context.Context, c *dbent.Client, code string, r RechargeCa
 		WHERE code=$1 AND state='opening'`, code, r.Hours, r.End, r.SprintMinutes); err != nil {
 		return err
 	}
+	// Hold the original payments through the roster check and prize insert.
+	// Refunds either finish before the count or see the committed settlement.
+	if _, err := c.ExecContext(ctx, `SELECT o.id FROM payment_orders o JOIN recharge_entries e ON e.order_id=o.id
+		WHERE e.team_code=$1 AND e.state='counted' ORDER BY o.id FOR SHARE OF o`, code); err != nil {
+		return err
+	}
 	var count, relay int
-	var sprint bool
+	var sprint, hostPresent bool
 	var extra, host int64
 	err := campaignRow(ctx, c, `SELECT coalesce(t.relay_roll,0),t.host_user_id,(t.price->>'extra')::bigint,
-		m.paid,coalesce(m.last_paid<=t.sprint_until,false) FROM recharge_teams t
-		CROSS JOIN LATERAL (SELECT count(*) AS paid,max(o.paid_at) last_paid FROM recharge_entries e
-		JOIN payment_orders o ON o.id=e.order_id WHERE e.team_code=t.code AND e.state='counted') m
-		WHERE t.code=$1 AND t.state='open' FOR UPDATE OF t`, []any{code}, &relay, &host, &extra, &count, &sprint)
+		m.paid,coalesce(m.last_paid<=t.sprint_until,false),coalesce(m.host_present,false) FROM recharge_teams t
+		CROSS JOIN LATERAL (SELECT count(*) AS paid,max(e.paid_at) last_paid,bool_or(e.user_id=t.host_user_id) host_present
+        FROM `+rechargeSeats+` e WHERE e.team_code=t.code AND e.state='counted' AND `+rechargeSeatFunded+`) m
+		WHERE t.code=$1 AND t.state='open' FOR UPDATE OF t`, []any{code}, &relay, &host, &extra, &count, &sprint, &hostPresent)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil
 	}
@@ -124,7 +144,7 @@ func advanceTeam(ctx context.Context, c *dbent.Client, code string, r RechargeCa
 	if err != nil {
 		return err
 	}
-	leader, err := rechargeRoll(r.Leader)
+	leader, err := rechargeRoll(r.Leader && hostPresent)
 	if err != nil {
 		return err
 	}
@@ -138,11 +158,11 @@ func advanceTeam(ctx context.Context, c *dbent.Client, code string, r RechargeCa
 		return err
 	}
 	_, err = c.ExecContext(ctx, `INSERT INTO recharge_rewards(order_id,slot,cents)
-		SELECT order_id,0,$2 FROM recharge_entries WHERE team_code=$1 AND state='counted'`, code, (extra*int64(rate)+5)/10)
+		SELECT order_id,0,$2 FROM `+rechargeSeats+` e WHERE team_code=$1 AND state='counted'`, code, (extra*int64(rate)+5)/10)
 	if err != nil {
 		return err
 	}
-	if r.Leader {
+	if r.Leader && hostPresent {
 		bonus := (extra*int64(leader-10) + 5) / 10
 		_, err = c.ExecContext(ctx, `INSERT INTO recharge_rewards(order_id,slot,cents,credited_at)
 			SELECT order_id,-1,$3,CASE WHEN $3::bigint=0 THEN now() END FROM recharge_entries
@@ -221,7 +241,9 @@ func (s *PaymentService) creditRecharge(ctx context.Context, key rechargeCredit)
 	}
 	defer func() { _ = tx.Rollback() }()
 	var uid, cents int64
-	err = campaignRow(ctx, tx.Client(), `UPDATE recharge_rewards r SET credited_at=now() FROM recharge_entries e
+	err = campaignRow(ctx, tx.Client(), `WITH funded AS (
+        SELECT id,user_id FROM `+rechargeOrders+` o WHERE id=$1 AND eligible FOR SHARE OF o
+    ) UPDATE recharge_rewards r SET credited_at=now() FROM recharge_entries e JOIN funded f ON f.id=e.order_id AND f.user_id=e.user_id
         WHERE r.order_id=$1 AND r.slot=$2 AND r.credited_at IS NULL AND e.order_id=r.order_id
         RETURNING e.user_id,r.cents`, []any{key.Order, key.Slot}, &uid, &cents)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -244,9 +266,12 @@ func (s *PaymentService) creditRecharge(ctx context.Context, key rechargeCredit)
 
 func (s *PaymentService) reconcileCampaigns(ctx context.Context) error {
 	ids, err := campaignJSON[int64](ctx, s.entClient, `SELECT to_jsonb(campaign_id) FROM (
-        SELECT e.campaign_id FROM recharge_entries e JOIN payment_orders o ON o.id=e.order_id
-        WHERE e.state='reserved' AND (o.status IN ('COMPLETED','CANCELLED','EXPIRED','FAILED') OR e.hold_until<=now())
-        UNION SELECT campaign_id FROM recharge_teams WHERE state IN ('opening','open') AND expires_at<=now()
+        SELECT e.campaign_id FROM recharge_entries e JOIN `+rechargeOrders+` o ON o.id=e.order_id
+        WHERE e.state='reserved' AND (o.eligible OR (e.team_code IS NOT NULL AND o.funded) OR o.refunded OR o.status IN ('CANCELLED','EXPIRED','FAILED') OR e.hold_until<=now())
+        UNION SELECT t.campaign_id FROM recharge_teams t JOIN recharge_campaigns c ON c.id=t.campaign_id
+            WHERE (t.state='opening' AND t.expires_at<=now()) OR (t.state='open' AND
+              ((t.expires_at<=now() AND `+rechargeUnderfilledTeam+`) OR `+rechargeReadyTeam+` OR
+               NOT EXISTS (SELECT FROM `+rechargeSeats+` e WHERE e.team_code=t.code AND e.state<>'released')))
         ) pending`)
 	if err != nil {
 		return err
@@ -267,7 +292,8 @@ func (s *PaymentService) reconcileCampaigns(ctx context.Context) error {
 		slog.Error("recharge card reconciliation", "error", err)
 	}
 	keys, err := campaignJSON[rechargeCredit](ctx, s.entClient, `SELECT jsonb_build_object('order',order_id,'slot',slot)
-        FROM recharge_rewards WHERE credited_at IS NULL ORDER BY retry_at,order_id,slot LIMIT 200`)
+        FROM recharge_rewards r JOIN `+rechargeOrders+` o ON o.id=r.order_id
+        WHERE credited_at IS NULL AND o.eligible ORDER BY retry_at,order_id,slot LIMIT 200`)
 	if err != nil {
 		return err
 	}

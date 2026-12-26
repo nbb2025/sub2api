@@ -60,8 +60,8 @@ func bindRecharge(ctx context.Context, c *dbent.Client, o *dbent.PaymentOrder, r
 	}
 	var count int
 	var pending bool
-	err = campaignRow(ctx, c, `SELECT count(*),coalesce(bool_or(e.state='reserved' OR t.state IN ('opening','open')),false)
-        FROM recharge_entries e JOIN recharge_teams t ON t.code=e.team_code
+	err = campaignRow(ctx, c, `SELECT count(*),coalesce(bool_or(`+rechargeActiveSeat+`),false)
+        FROM `+rechargeSeats+` e JOIN recharge_teams t ON t.code=e.team_code
         WHERE e.campaign_id=$1 AND e.user_id=$2 AND e.state<>'released'`, []any{pick.Campaign, o.UserID}, &count, &pending)
 	if err != nil {
 		return err
@@ -113,8 +113,9 @@ func bindRecharge(ctx context.Context, c *dbent.Client, o *dbent.PaymentOrder, r
 		var end time.Time
 		err = campaignRow(ctx, c, `SELECT t.expires_at FROM recharge_teams t WHERE t.code=$1 AND t.campaign_id=$2 AND t.state='open'
             AND t.price=jsonb_build_object('pay',$3::bigint,'credit',$4::bigint,'extra',$5::bigint)
-            AND (SELECT count(*) FROM recharge_entries e WHERE e.team_code=t.code AND e.state<>'released')<$6 FOR UPDATE`,
-			[]any{code, pick.Campaign, pick.Price.Pay, pick.Price.Credit, pick.Price.Extra, r.Size}, &end)
+            AND (SELECT count(*) FROM `+rechargeSeats+` e WHERE e.team_code=t.code AND e.state<>'released')<$6
+            AND NOT EXISTS (SELECT FROM recharge_entries e WHERE e.team_code=t.code AND e.state='counted' AND e.user_id=$7) FOR UPDATE`,
+			[]any{code, pick.Campaign, pick.Price.Pay, pick.Price.Credit, pick.Price.Extra, r.Size, o.UserID}, &end)
 		if errors.Is(err, sql.ErrNoRows) {
 			return campaignConflict("拼团已满、已结束或报价已变化")
 		}
@@ -141,15 +142,17 @@ func bindRecharge(ctx context.Context, c *dbent.Client, o *dbent.PaymentOrder, r
 
 // Preserve seats for confirmed payments while a balance fulfillment is retried.
 func releaseReservations(ctx context.Context, c *dbent.Client, id int64) error {
-	_, err := c.ExecContext(ctx, `UPDATE recharge_entries e SET state='released' FROM payment_orders o
+	_, err := c.ExecContext(ctx, `UPDATE recharge_entries e SET state='released' FROM `+rechargeOrders+` o
         WHERE e.campaign_id=$1 AND e.state='reserved' AND e.order_id=o.id AND
-        (o.paid_at>e.hold_until OR (o.paid_at IS NULL AND
+        (o.refunded OR o.paid_at>e.hold_until OR (o.paid_at IS NULL AND
          (e.hold_until<=now() OR o.status IN ('CANCELLED','EXPIRED','FAILED'))))`, id)
 	if err != nil {
 		return err
 	}
-	_, err = c.ExecContext(ctx, `UPDATE recharge_teams t SET state='expired' WHERE t.campaign_id=$1 AND t.state IN ('opening','open')
-        AND (t.state='opening' OR t.expires_at<=now())
+	_, err = c.ExecContext(ctx, `UPDATE recharge_teams t SET state='expired' FROM recharge_campaigns c
+        WHERE c.id=t.campaign_id AND t.campaign_id=$1 AND t.state IN ('opening','open')
+        AND (t.state='opening' OR (t.expires_at<=now() AND `+rechargeUnderfilledTeam+`) OR
+            NOT EXISTS(SELECT FROM `+rechargeSeats+` e WHERE e.team_code=t.code AND e.state='counted'))
         AND NOT EXISTS(SELECT FROM recharge_entries e WHERE e.team_code=t.code AND e.state='reserved')`, id)
 	return err
 }

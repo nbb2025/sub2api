@@ -62,11 +62,12 @@ func (s *PaymentService) mintRechargeInvite(ctx context.Context, uid int64, code
 	err := campaignRow(ctx, s.entClient, `INSERT INTO recharge_team_links(team_code,user_id,token)
 	SELECT t.code,e.user_id,$4::text
 	FROM recharge_teams t JOIN recharge_campaigns c ON c.id=t.campaign_id JOIN recharge_entries e ON e.team_code=t.code
+    JOIN `+rechargeOrders+` o ON o.id=e.order_id AND o.user_id=e.user_id
 	WHERE t.code=$1 AND e.user_id=$2 AND (
 	  ($3 AND t.state='opening' AND e.state='reserved' AND t.host_user_id=$2 AND t.expires_at>now()) OR
-	  (NOT $3 AND e.state='counted' AND ((t.state='open' AND t.expires_at>now() AND c.enabled)
+	  (NOT $3 AND o.eligible AND e.state='counted' AND ((t.state='open' AND t.expires_at>now() AND c.enabled)
 	   OR (t.state='won' AND (c.rules->>'report')::bool))))
-	ON CONFLICT(team_code,user_id) DO UPDATE SET team_code=excluded.team_code
+	FOR SHARE OF o ON CONFLICT(team_code,user_id) DO UPDATE SET team_code=excluded.team_code
 	RETURNING token,coalesce(short_url,'')`, []any{code, uid, opening, uuid.NewString()}, &token, &cached)
 	if errors.Is(err, sql.ErrNoRows) {
 		return "", campaignConflict("仅已参团成员可分享有效拼团或战报")

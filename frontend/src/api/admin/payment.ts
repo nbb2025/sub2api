@@ -53,9 +53,19 @@ export interface UpdatePaymentConfigRequest {
   help_text?: string
 }
 
+export interface RefundRequest {
+  amount: number
+  reason: string
+  deduct_balance?: boolean
+  force?: boolean
+  reviewed_failure_id?: string
+}
+
 export interface RefundResult {
   success: boolean
   warning?: string
+  warning_code?: string
+  legacy_review_id?: string
   require_force?: boolean
   balance_deducted?: number
   subscription_days_deducted?: number
@@ -116,7 +126,7 @@ export const adminPaymentAPI = {
   },
 
   /** Process a refund */
-  refundOrder(id: number, data: { amount: number; reason: string; deduct_balance?: boolean; force?: boolean }) {
+  refundOrder(id: number, data: RefundRequest) {
     return apiClient.post<RefundResult>(`/admin/payment/orders/${id}/refund`, data)
   },
 

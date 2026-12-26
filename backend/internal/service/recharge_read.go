@@ -61,18 +61,20 @@ const teamViewSQL = `SELECT jsonb_build_object(
   'expires',t.expires_at,'paid',m.paid,'reserved',m.held,
   'available',c.enabled AND t.state='open' AND t.expires_at>now() AND m.held+m.paid<(c.rules->>'size')::int)
   FROM recharge_teams t JOIN recharge_campaigns c ON c.id=t.campaign_id
-  CROSS JOIN LATERAL (SELECT count(*) FILTER(WHERE e.state='counted') AS paid,
-      count(*) FILTER(WHERE e.state='reserved') AS held,
-      bool_or(e.user_id=$1 AND e.state='counted') AS confirmed
-      FROM recharge_entries e WHERE e.team_code=t.code AND e.state<>'released') m `
+  CROSS JOIN LATERAL (SELECT count(*) FILTER(WHERE e.state='counted' AND (t.state='won' OR ` + rechargeSeatFunded + `)) AS paid,
+      count(*) FILTER(WHERE e.state='reserved' OR (e.state='counted' AND t.state<>'won' AND NOT (` + rechargeSeatFunded + `))) AS held,
+      bool_or(e.user_id=$1 AND e.state='counted' AND e.eligible) AS confirmed
+      FROM ` + rechargeSeats + ` e WHERE e.team_code=t.code AND e.state<>'released') m `
 
 // Only a member-specific short link is valid. Never infer an AFF
 // inviter from a team ID, request body or the presence of a leader.
 func resolveRechargeInvite(ctx context.Context, c *dbent.Client, token string) (string, error) {
 	var code string
-	err := campaignRow(ctx, c, `SELECT team_code FROM recharge_team_links l
+	err := campaignRow(ctx, c, `SELECT l.team_code FROM recharge_team_links l
     JOIN users u ON u.id=l.user_id AND u.deleted_at IS NULL AND u.status='active'
-	WHERE token=$1 AND short_url IS NOT NULL AND EXISTS (SELECT FROM recharge_entries e WHERE e.team_code=l.team_code AND e.user_id=l.user_id AND e.state='counted')`, []any{token}, &code)
+	JOIN recharge_entries e ON e.team_code=l.team_code AND e.user_id=l.user_id AND e.state='counted'
+    JOIN `+rechargeOrders+` o ON o.id=e.order_id AND o.user_id=e.user_id AND o.eligible
+    WHERE l.token=$1 AND l.short_url IS NOT NULL FOR SHARE OF o`, []any{token}, &code)
 	if errors.Is(err, sql.ErrNoRows) {
 		return "", infraerrors.NotFound("TEAM_NOT_FOUND", "邀请不存在")
 	}
@@ -117,7 +119,7 @@ func (s *PaymentService) RechargeOverview(ctx context.Context, uid int64) (*Rech
         FILTER (WHERE starts_at<=now() AND (coalesce((rules->>'card_rate')::int,0)=0 OR (
             (SELECT count(*) FROM recharge_cards k WHERE k.campaign_id=c.id AND k.state IN ('ready','used'))<(rules->>'capacity')::int
             AND (SELECT count(*) FROM recharge_cards k WHERE k.campaign_id=c.id AND k.user_id=$1 AND k.state='ready')+
-                (SELECT count(*) FROM recharge_entries e WHERE e.campaign_id=c.id AND e.user_id=$1 AND e.state<>'released') < (rules->>'limit')::int
+                (SELECT count(*) FROM `+rechargeSeats+` e WHERE e.campaign_id=c.id AND e.user_id=$1 AND e.state<>'released') < (rules->>'limit')::int
         ))), '[]'::jsonb) FROM scheduled c`, []any{uid}, &out.ServerNow, &next, &rawOffers)
 	if err != nil {
 		return nil, err
@@ -144,7 +146,7 @@ func (s *PaymentService) RechargeOverview(ctx context.Context, uid int64) (*Rech
 		out.Offers = append(out.Offers, item)
 	}
 	out.Mine, err = campaignJSON[RechargeTeamView](ctx, s.entClient, teamViewSQL+`WHERE EXISTS (
-        SELECT FROM recharge_entries x WHERE x.team_code=t.code AND x.user_id=$1 AND x.state<>'released')
+        SELECT FROM `+rechargeSeats+` x WHERE x.team_code=t.code AND x.user_id=$1 AND x.state<>'released')
         ORDER BY t.created_at DESC LIMIT 30`, uid)
 	if err != nil {
 		return nil, err
@@ -154,6 +156,7 @@ func (s *PaymentService) RechargeOverview(ctx context.Context, uid int64) (*Rech
 	}
 	out.Cards, err = campaignJSON[RechargeCard](ctx, s.entClient, `SELECT jsonb_build_object('id',c.id,'rules',c.rules,'price',k.price,'order_id',k.order_id)
         FROM recharge_cards k JOIN recharge_campaigns c ON c.id=k.campaign_id
+        JOIN `+rechargeOrders+` o ON o.id=k.order_id AND o.user_id=k.user_id AND o.eligible
         WHERE k.user_id=$1 AND k.state='ready' AND c.enabled AND (c.rules->>'end')::timestamptz>now()
         ORDER BY k.order_id DESC`, uid)
 	if err != nil {
@@ -167,20 +170,25 @@ func (s *PaymentService) RechargeOverview(ctx context.Context, uid int64) (*Rech
         'credited',r.credited_at IS NOT NULL,'time',r.created_at)
         FROM recharge_entries e JOIN recharge_rewards r USING(order_id)
         JOIN recharge_campaigns c ON c.id=CASE WHEN r.slot>0 THEN coalesce(e.draw_campaign_id,e.campaign_id) ELSE e.campaign_id END
-        WHERE e.user_id=$1 ORDER BY r.created_at DESC,r.slot LIMIT 100`, uid)
+        JOIN `+rechargeOrders+` o ON o.id=e.order_id AND o.user_id=e.user_id
+        WHERE e.user_id=$1 AND (r.credited_at IS NOT NULL OR NOT o.refunded) ORDER BY r.created_at DESC,r.slot LIMIT 100`, uid)
 	return out, err
 }
 
 func (s *PaymentService) AdminCampaigns(ctx context.Context) ([]json.RawMessage, error) {
-	return campaignJSON[json.RawMessage](ctx, s.entClient, `WITH payouts AS (SELECT CASE WHEN r.slot>0 THEN coalesce(e.draw_campaign_id,e.campaign_id) ELSE e.campaign_id END AS campaign_id,r.*
-        FROM recharge_entries e JOIN recharge_rewards r USING(order_id))
+	return campaignJSON[json.RawMessage](ctx, s.entClient, `WITH payouts AS (SELECT CASE WHEN r.slot>0 THEN coalesce(e.draw_campaign_id,e.campaign_id) ELSE e.campaign_id END AS campaign_id,r.*,o.refunded
+        FROM recharge_entries e JOIN recharge_rewards r USING(order_id)
+        JOIN `+rechargeOrders+` o ON o.id=e.order_id AND o.user_id=e.user_id)
         SELECT jsonb_build_object('id',c.id,'rules',c.rules,'enabled',c.enabled,
         'cards',(SELECT count(*) FROM recharge_cards k WHERE k.campaign_id=c.id AND k.state IN ('ready','used')),
         'opened',(SELECT count(DISTINCT e.team_code) FROM recharge_entries e WHERE e.campaign_id=c.id AND e.state='counted'),
         'won',(SELECT count(*) FROM recharge_teams WHERE campaign_id=c.id AND state='won'),
         'sprint_wins',(SELECT count(*) FROM recharge_teams WHERE campaign_id=c.id AND sprint_won),
-        'paid',(SELECT count(*) FROM recharge_entries e WHERE (e.campaign_id=c.id OR e.draw_campaign_id=c.id) AND e.state='counted'),
+        'paid',(SELECT count(*) FROM recharge_entries e JOIN `+rechargeOrders+` o ON o.id=e.order_id
+            WHERE (e.campaign_id=c.id OR e.draw_campaign_id=c.id) AND e.state='counted'
+            AND (e.team_code IS NULL OR e.draw_campaign_id=c.id OR o.funded OR
+                EXISTS (SELECT FROM recharge_rewards r WHERE r.order_id=e.order_id AND r.slot=0))),
         'credited',coalesce(sum(r.cents) FILTER(WHERE r.credited_at IS NOT NULL),0),
-        'pending',count(r.order_id) FILTER(WHERE r.credited_at IS NULL),'draws',count(*) FILTER(WHERE r.slot>0))
+        'pending',count(r.order_id) FILTER(WHERE r.credited_at IS NULL AND NOT r.refunded),'draws',count(*) FILTER(WHERE r.slot>0))
         FROM recharge_campaigns c LEFT JOIN payouts r ON r.campaign_id=c.id GROUP BY c.id ORDER BY c.enabled DESC,c.id DESC`)
 }
