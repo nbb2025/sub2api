@@ -22,3 +22,26 @@ describe('image usage sizes', () => {
     })).toBe('512 x 3, 1K x 2, 2K x 1, 4K x 1, 8K x 2')
   })
 })
+
+const t = (key: string) => key
+
+describe('imageUsage 8K tier formatting', () => {
+  it('recognizes 512, 1K, 2K, 4K, 8K, and mixed as standard billing sizes', () => {
+    for (const tier of ['512', '1K', '2K', '4K', '8K', 'mixed']) {
+      expect(formatImageBillingSize({ ...imageUsage, image_size: tier }, t)).toBe(tier)
+    }
+    expect(formatImageBillingSize({ ...imageUsage, image_size: 'custom' }, t)).toBe(
+      'usage.imageSizeLegacyUnstandardized: custom'
+    )
+    expect(formatImageBillingSize({ ...imageUsage, image_size: null }, t)).toBe('usage.imageSizeNotRecorded')
+  })
+
+  it('includes 8K counts in image size breakdowns', () => {
+    expect(formatImageSizeBreakdown({ ...imageUsage, image_size: null, image_size_breakdown: { '8K': 2 } })).toBe(
+      '8K x 2'
+    )
+    expect(formatImageSizeBreakdown({ ...imageUsage, image_size: null, image_size_breakdown: { '4K': 1, '8K': 2 } })).toBe(
+      '4K x 1, 8K x 2'
+    )
+  })
+})

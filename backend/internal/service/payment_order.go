@@ -519,7 +519,7 @@ func (s *PaymentService) invokeProvider(ctx context.Context, order *dbent.Paymen
 	sanitizeCreatePaymentResponseDetails(pr)
 	// Do not overwrite the callback's trade number or fulfillment lease if
 	// the provider sent the paid event before its create response arrived.
-	_, err = s.entClient.PaymentOrder.Update().Where(paymentorder.IDEQ(order.ID),
+	updated, err := s.entClient.PaymentOrder.Update().Where(paymentorder.IDEQ(order.ID),
 		paymentorder.StatusEQ(OrderStatusPending), paymentorder.PaidAtIsNil()).
 		SetNillablePaymentTradeNo(psNilIfEmpty(pr.TradeNo)).
 		SetNillablePayURL(psNilIfEmpty(pr.PayURL)).
@@ -529,6 +529,11 @@ func (s *PaymentService) invokeProvider(ctx context.Context, order *dbent.Paymen
 		Save(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("update order with payment details: %w", err)
+	}
+	if updated == 0 {
+		// A cancellation, expiry or payment won during creation. A fresh
+		// checkout URL or QR code would invite payment on a closed order.
+		return nil, infraerrors.Conflict("PAYMENT_STATUS_UNKNOWN", "order status changed, check the original order")
 	}
 	s.writeAuditLog(ctx, order.ID, "ORDER_CREATED", fmt.Sprintf("user:%d", req.UserID), map[string]any{
 		"paymentAmount":  req.Amount,

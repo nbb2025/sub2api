@@ -12,6 +12,7 @@ import (
 	dbent "github.com/Wei-Shaw/sub2api/ent"
 	"github.com/Wei-Shaw/sub2api/ent/enttest"
 	"github.com/Wei-Shaw/sub2api/internal/payment"
+	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/pagination"
 	"github.com/stretchr/testify/require"
 
@@ -29,6 +30,8 @@ type paymentOrderLifecycleQueryProvider struct {
 	responses         []*payment.QueryOrderResponse
 	resp              *payment.QueryOrderResponse
 	queryErr          error
+	onQuery           func()
+	onCancel          func() error
 }
 
 type paymentOrderLifecycleRedeemRepo struct {
@@ -61,6 +64,9 @@ func (p *paymentOrderLifecycleQueryProvider) CreatePayment(context.Context, paym
 func (p *paymentOrderLifecycleQueryProvider) QueryOrder(_ context.Context, tradeNo string) (*payment.QueryOrderResponse, error) {
 	p.lastQueryTradeNo = tradeNo
 	p.queryCalls++
+	if p.onQuery != nil {
+		p.onQuery()
+	}
 	if p.queryErr != nil {
 		return nil, p.queryErr
 	}
@@ -85,6 +91,9 @@ func (p *paymentOrderLifecycleQueryProvider) Refund(context.Context, payment.Ref
 func (p *paymentOrderLifecycleQueryProvider) CancelPayment(_ context.Context, tradeNo string) error {
 	p.lastCancelTradeNo = tradeNo
 	p.cancelCalls++
+	if p.onCancel != nil {
+		return p.onCancel()
+	}
 	return nil
 }
 
@@ -727,6 +736,122 @@ func TestReconcilePendingPaymentOrdersQueriesAlipayOrder(t *testing.T) {
 	require.Equal(t, order.OutTradeNo, provider.lastQueryTradeNo)
 }
 
+func TestReconcilePendingPaymentOrders_OneCentOffsetFulfillsAndMismatchDoesNotCountRecovered(t *testing.T) {
+	ctx := context.Background()
+	client := newPaymentOrderLifecycleTestClient(t)
+
+	user, err := client.User.Create().
+		SetEmail("reconcile-tolerance@example.com").
+		SetPasswordHash("hash").
+		SetUsername("reconcile-tolerance-user").
+		Save(ctx)
+	require.NoError(t, err)
+
+	// Order 1: expected 20.00, upstream paid 20.01 (exact 1-cent float boundary #9521) -> fulfills.
+	orderOK, err := client.PaymentOrder.Create().
+		SetUserID(user.ID).
+		SetUserEmail(user.Email).
+		SetUserName(user.Username).
+		SetAmount(20).
+		SetPayAmount(20.00).
+		SetFeeRate(0).
+		SetRechargeCode("WXPAY-2001").
+		SetOutTradeNo("sub2_wxpay_2001").
+		SetPaymentType(payment.TypeWxpay).
+		SetPaymentTradeNo("").
+		SetOrderType(payment.OrderTypeBalance).
+		SetStatus(OrderStatusPending).
+		SetExpiresAt(time.Now().Add(time.Hour)).
+		SetClientIP("127.0.0.1").
+		SetSrcHost("api.example.com").
+		Save(ctx)
+	require.NoError(t, err)
+
+	// Order 2: expected 20.00, upstream paid 15.00 (true mismatch) -> must NOT count as recovered,
+	// and CancelOrder must NOT cancel an order that upstream reports as paid.
+	orderMismatch, err := client.PaymentOrder.Create().
+		SetUserID(user.ID).
+		SetUserEmail(user.Email).
+		SetUserName(user.Username).
+		SetAmount(20).
+		SetPayAmount(20.00).
+		SetFeeRate(0).
+		SetRechargeCode("ALIPAY-MISMATCH").
+		SetOutTradeNo("sub2_alipay_mismatch").
+		SetPaymentType(payment.TypeAlipay).
+		SetPaymentTradeNo("").
+		SetOrderType(payment.OrderTypeBalance).
+		SetStatus(OrderStatusPending).
+		SetExpiresAt(time.Now().Add(time.Hour)).
+		SetClientIP("127.0.0.1").
+		SetSrcHost("api.example.com").
+		Save(ctx)
+	require.NoError(t, err)
+
+	userRepo := &mockUserRepo{
+		getByIDUser: &User{ID: user.ID, Email: user.Email, Username: user.Username, Balance: 0},
+	}
+	userRepo.updateBalanceFn = func(ctx context.Context, id int64, amount float64) error {
+		userRepo.getByIDUser.Balance += amount
+		return nil
+	}
+	redeemRepo := &paymentOrderLifecycleRedeemRepo{
+		codesByCode: map[string]*RedeemCode{
+			orderOK.RechargeCode:       {ID: 101, Code: orderOK.RechargeCode, Type: RedeemTypeBalance, Value: 20, Status: StatusUnused},
+			orderMismatch.RechargeCode: {ID: 102, Code: orderMismatch.RechargeCode, Type: RedeemTypeBalance, Value: 20, Status: StatusUnused},
+		},
+	}
+	redeemService := NewRedeemService(redeemRepo, userRepo, nil, nil, nil, client, nil, nil)
+
+	registry := payment.NewRegistry()
+	wxProvider := &paymentOrderLifecycleQueryProvider{
+		key: payment.TypeWxpay,
+		resp: &payment.QueryOrderResponse{
+			TradeNo: "wx-trade-2001",
+			Status:  payment.ProviderStatusPaid,
+			Amount:  20.01,
+		},
+	}
+	alipayProvider := &paymentOrderLifecycleQueryProvider{
+		key: payment.TypeAlipay,
+		resp: &payment.QueryOrderResponse{
+			TradeNo: "ali-trade-mismatch",
+			Status:  payment.ProviderStatusPaid,
+			Amount:  15.00,
+		},
+	}
+	registry.Register(wxProvider)
+	registry.Register(alipayProvider)
+
+	svc := &PaymentService{
+		entClient:       client,
+		registry:        registry,
+		redeemService:   redeemService,
+		userRepo:        userRepo,
+		providersLoaded: true,
+	}
+
+	recovered, err := svc.ReconcilePendingPaymentOrders(ctx)
+	require.NoError(t, err)
+	require.Equal(t, 1, recovered, "only fulfilled order should count as recovered")
+
+	reloadedOK, err := client.PaymentOrder.Get(ctx, orderOK.ID)
+	require.NoError(t, err)
+	require.Equal(t, OrderStatusCompleted, reloadedOK.Status)
+	require.Equal(t, 20.0, userRepo.getByIDUser.Balance)
+
+	reloadedMismatch, err := client.PaymentOrder.Get(ctx, orderMismatch.ID)
+	require.NoError(t, err)
+	require.Equal(t, OrderStatusPending, reloadedMismatch.Status)
+
+	cancelOutcome, err := svc.CancelOrder(ctx, orderMismatch.ID, user.ID)
+	require.NoError(t, err)
+	require.Equal(t, checkPaidResultAlreadyPaid, cancelOutcome)
+	reloadedAfterCancel, err := client.PaymentOrder.Get(ctx, orderMismatch.ID)
+	require.NoError(t, err)
+	require.Equal(t, OrderStatusPending, reloadedAfterCancel.Status)
+}
+
 func TestVerifyOrderByOutTradeNoUsesOutTradeNoWhenPaymentTradeNoAlreadyExistsForAlipay(t *testing.T) {
 	ctx := context.Background()
 	client := newPaymentOrderLifecycleTestClient(t)
@@ -925,4 +1050,359 @@ func TestExpireTimedOutOrdersKeepsOrderPendingWhenUpstreamQueryFails(t *testing.
 	reloaded, err = client.PaymentOrder.Get(ctx, longTimedOut.ID)
 	require.NoError(t, err)
 	require.Equal(t, OrderStatusExpired, reloaded.Status, "after the retry window the order expires anyway")
+}
+
+// The payment gateway can return a stale response after the webhook has
+// already changed the same row. Run the callback inside the provider double
+// so the interleaving is deterministic, without sleeps or external requests.
+func pendingLifecycleOrder(t *testing.T) (*PaymentService, *dbent.PaymentOrder, *paymentOrderLifecycleQueryProvider) {
+	t.Helper()
+	ctx := t.Context()
+	client := newPaymentOrderLifecycleTestClient(t)
+	user, err := client.User.Create().SetEmail("payment-race@example.invalid").
+		SetPasswordHash("test").SetUsername("payment-race").Save(ctx)
+	require.NoError(t, err)
+	order, err := client.PaymentOrder.Create().SetUserID(user.ID).SetUserEmail(user.Email).
+		SetUserName(user.Username).SetAmount(20).SetPayAmount(20).SetFeeRate(0).
+		SetRechargeCode("RC-TEST").SetOutTradeNo("sub2_race").SetPaymentType(payment.TypeAlipay).SetPaymentTradeNo("").
+		SetOrderType(payment.OrderTypeBalance).SetStatus(OrderStatusPending).
+		SetExpiresAt(time.Now().Add(time.Hour)).SetClientIP("127.0.0.1").SetSrcHost("example.invalid").Save(ctx)
+	require.NoError(t, err)
+	provider := &paymentOrderLifecycleQueryProvider{resp: &payment.QueryOrderResponse{Status: payment.ProviderStatusPending}}
+	registry := payment.NewRegistry()
+	registry.Register(provider)
+	return &PaymentService{entClient: client, registry: registry, providersLoaded: true}, order, provider
+}
+
+func TestCancelOrderPaymentWinsDuringProviderCall(t *testing.T) {
+	for _, tc := range []struct {
+		name, status string
+		duringCancel bool
+	}{
+		{"paid during lookup", OrderStatusPaid, false},
+		{"settling during lookup", OrderStatusRecharging, false},
+		{"completed during close", OrderStatusCompleted, true},
+		{"paid fulfillment failed during close", OrderStatusFailed, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			svc, order, provider := pendingLifecycleOrder(t)
+			paid := func() {
+				_, err := svc.entClient.PaymentOrder.UpdateOneID(order.ID).SetStatus(tc.status).
+					SetPaidAt(time.Now()).SetPaymentTradeNo("webhook-trade").Save(ctx)
+				require.NoError(t, err)
+			}
+			if tc.duringCancel {
+				provider.onCancel = func() error { paid(); return nil }
+			} else {
+				provider.onQuery = paid
+			}
+			outcome, err := svc.CancelOrder(ctx, order.ID, order.UserID)
+			require.NoError(t, err)
+			require.Equal(t, checkPaidResultAlreadyPaid, outcome)
+			if !tc.duringCancel {
+				require.Zero(t, provider.cancelCalls)
+			}
+			got, err := svc.entClient.PaymentOrder.Get(ctx, order.ID)
+			require.NoError(t, err)
+			require.Equal(t, tc.status, got.Status)
+			require.NotNil(t, got.PaidAt)
+			require.False(t, svc.hasAuditLog(ctx, order.ID, "ORDER_CANCELLED"))
+		})
+	}
+}
+
+func TestExpiredOrderDoesNotCountConcurrentPaymentOrOtherExpiry(t *testing.T) {
+	for _, status := range []string{OrderStatusCompleted, OrderStatusExpired} {
+		t.Run(status, func(t *testing.T) {
+			ctx := t.Context()
+			svc, order, provider := pendingLifecycleOrder(t)
+			_, err := svc.entClient.PaymentOrder.UpdateOneID(order.ID).SetExpiresAt(time.Now().Add(-time.Minute)).Save(ctx)
+			require.NoError(t, err)
+			provider.onCancel = func() error {
+				update := svc.entClient.PaymentOrder.UpdateOneID(order.ID).SetStatus(status)
+				if status == OrderStatusCompleted {
+					update.SetPaidAt(time.Now())
+				}
+				_, err := update.Save(ctx)
+				require.NoError(t, err)
+				return nil
+			}
+			expired, err := svc.ExpireTimedOutOrders(ctx)
+			require.NoError(t, err)
+			require.Zero(t, expired)
+			require.False(t, svc.hasAuditLog(ctx, order.ID, "ORDER_EXPIRED"))
+		})
+	}
+}
+
+func TestPaidWithInvalidAmountIsNeverCancelledOrExpired(t *testing.T) {
+	for _, action := range []string{"cancel", "admin", "expiry"} {
+		t.Run(action, func(t *testing.T) {
+			ctx := t.Context()
+			svc, order, provider := pendingLifecycleOrder(t)
+			provider.responses = []*payment.QueryOrderResponse{
+				{Status: payment.ProviderStatusPaid, Amount: 0},
+				{Status: payment.ProviderStatusPending},
+			}
+			if action == "expiry" {
+				_, err := svc.entClient.PaymentOrder.UpdateOneID(order.ID).
+					SetExpiresAt(time.Now().Add(-paymentExpiryQueryRetryWindow - time.Minute)).Save(ctx)
+				require.NoError(t, err)
+				expired, err := svc.ExpireTimedOutOrders(ctx)
+				require.NoError(t, err)
+				require.Zero(t, expired)
+			} else {
+				var outcome string
+				var err error
+				if action == "admin" {
+					outcome, err = svc.AdminCancelOrder(ctx, order.ID)
+				} else {
+					outcome, err = svc.CancelOrder(ctx, order.ID, order.UserID)
+				}
+				require.NoError(t, err)
+				require.Equal(t, checkPaidResultAlreadyPaid, outcome)
+			}
+			require.Equal(t, 2, provider.queryCalls)
+			require.Zero(t, provider.cancelCalls)
+			got, err := svc.entClient.PaymentOrder.Get(ctx, order.ID)
+			require.NoError(t, err)
+			require.Equal(t, OrderStatusPending, got.Status)
+			require.Nil(t, got.PaidAt)
+			require.True(t, svc.hasAuditLog(ctx, order.ID, "PAYMENT_INVALID_AMOUNT"))
+		})
+	}
+}
+
+func TestCancelOrderUnknownProviderResultCannotConfirmCancellation(t *testing.T) {
+	for _, action := range []string{"query failed", "close failed", "empty response", "unexpected status"} {
+		t.Run(action, func(t *testing.T) {
+			ctx := t.Context()
+			svc, order, provider := pendingLifecycleOrder(t)
+			switch action {
+			case "query failed":
+				provider.queryErr = errors.New("synthetic interrupted query")
+			case "close failed":
+				provider.onCancel = func() error { return errors.New("synthetic interrupted close") }
+			case "empty response":
+				provider.resp = nil
+			case "unexpected status":
+				provider.resp.Status = "unknown"
+			}
+			outcome, err := svc.CancelOrder(ctx, order.ID, order.UserID)
+			require.Error(t, err)
+			require.Equal(t, 409, infraerrors.Code(err))
+			require.Equal(t, "PAYMENT_STATUS_UNKNOWN", infraerrors.Reason(err))
+			require.Empty(t, outcome)
+			got, err := svc.entClient.PaymentOrder.Get(ctx, order.ID)
+			require.NoError(t, err)
+			require.Equal(t, OrderStatusPending, got.Status)
+			require.False(t, svc.hasAuditLog(ctx, order.ID, "ORDER_CANCELLED"))
+		})
+	}
+}
+
+func TestReconcilePendingOrderDoesNotCountAcknowledgedUnsupportedOrder(t *testing.T) {
+	ctx := t.Context()
+	svc, order, provider := pendingLifecycleOrder(t)
+	_, err := svc.entClient.PaymentOrder.UpdateOneID(order.ID).SetOrderType("legacy-unsupported").Save(ctx)
+	require.NoError(t, err)
+	provider.resp = &payment.QueryOrderResponse{Status: payment.ProviderStatusPaid, Amount: 20, TradeNo: "paid-but-failed"}
+	recovered, err := svc.ReconcilePendingPaymentOrders(ctx)
+	require.NoError(t, err)
+	got, err := svc.entClient.PaymentOrder.Get(ctx, order.ID)
+	require.NoError(t, err)
+	require.Equal(t, OrderStatusFailed, got.Status)
+	require.NotNil(t, got.PaidAt)
+	require.Zero(t, recovered)
+}
+
+func TestReconcilePendingOrderCannotOverwriteConcurrentFulfillmentLease(t *testing.T) {
+	ctx := t.Context()
+	svc, order, provider := pendingLifecycleOrder(t)
+	var lease time.Time
+	provider.onQuery = func() {
+		current, err := svc.entClient.PaymentOrder.UpdateOneID(order.ID).
+			SetStatus(OrderStatusRecharging).SetPaidAt(time.Now()).
+			SetUpdatedAt(time.Now().Add(-time.Second)).SetPaymentTradeNo("verified-webhook").Save(ctx)
+		require.NoError(t, err)
+		lease = current.UpdatedAt
+	}
+	provider.resp = &payment.QueryOrderResponse{Status: payment.ProviderStatusPaid, Amount: 20, TradeNo: "late-query"}
+	recovered, err := svc.ReconcilePendingPaymentOrders(ctx)
+	require.NoError(t, err)
+	require.Zero(t, recovered)
+	got, err := svc.entClient.PaymentOrder.Get(ctx, order.ID)
+	require.NoError(t, err)
+	require.Equal(t, OrderStatusRecharging, got.Status)
+	require.Equal(t, "verified-webhook", got.PaymentTradeNo)
+	require.True(t, lease.Equal(got.UpdatedAt), "stale lookup must not invalidate a live fulfillment lease")
+}
+
+func TestInvalidPaidQueryCannotReplaceTradeNumberOrCloseOrder(t *testing.T) {
+	for _, status := range []string{payment.ProviderStatusPaid, payment.ProviderStatusRefunded} {
+		t.Run(status, func(t *testing.T) {
+			ctx := t.Context()
+			svc, order, provider := pendingLifecycleOrder(t)
+			_, err := svc.entClient.PaymentOrder.UpdateOneID(order.ID).SetPaymentTradeNo("original-trade").Save(ctx)
+			require.NoError(t, err)
+			provider.resp = &payment.QueryOrderResponse{Status: status, Amount: order.PayAmount + 10, TradeNo: "unverified"}
+			outcome, err := svc.CancelOrder(ctx, order.ID, order.UserID)
+			require.NoError(t, err)
+			require.Equal(t, checkPaidResultAlreadyPaid, outcome)
+			require.Zero(t, provider.cancelCalls)
+			got, err := svc.entClient.PaymentOrder.Get(ctx, order.ID)
+			require.NoError(t, err)
+			require.Equal(t, OrderStatusPending, got.Status)
+			require.Nil(t, got.PaidAt)
+			require.Equal(t, "original-trade", got.PaymentTradeNo)
+		})
+	}
+}
+
+func TestLatePaymentCreationCannotReturnStaleCheckout(t *testing.T) {
+	// EasyPay popup builds a URL locally. A second tab can cancel the order
+	// after its initial INSERT and before the create handler saves that URL.
+	for _, status := range []string{OrderStatusPending, OrderStatusCancelled, OrderStatusExpired, OrderStatusPaid, OrderStatusCompleted} {
+		t.Run(status, func(t *testing.T) {
+			ctx := t.Context()
+			svc, order, _ := pendingLifecycleOrder(t)
+			if status != OrderStatusPending {
+				update := svc.entClient.PaymentOrder.UpdateOneID(order.ID).SetStatus(status)
+				if status == OrderStatusPaid || status == OrderStatusCompleted {
+					update.SetPaidAt(time.Now()).SetPaymentTradeNo("webhook-trade")
+				}
+				_, err := update.Save(ctx)
+				require.NoError(t, err)
+			}
+			sel := &payment.InstanceSelection{
+				ProviderKey: payment.TypeEasyPay, InstanceID: "42", PaymentMode: "popup",
+				Config: map[string]string{
+					"pid": "1", "pkey": "test", "paymentMode": "popup", "apiBase": "https://gateway.invalid",
+					"notifyUrl": "https://example.invalid/notify", "returnUrl": "https://example.invalid/result",
+				},
+			}
+			req := CreateOrderRequest{UserID: order.UserID, Amount: order.Amount, PaymentType: order.PaymentType}
+			response, err := svc.invokeProvider(ctx, order, req, &PaymentConfig{}, order.Amount, "20.00", order.PayAmount, nil, sel)
+			if status == OrderStatusPending {
+				require.NoError(t, err)
+				require.NotNil(t, response)
+				require.Contains(t, response.PayURL, "https://gateway.invalid/submit.php?")
+				require.True(t, svc.hasAuditLog(ctx, order.ID, "ORDER_CREATED"))
+				return
+			}
+			require.Error(t, err)
+			require.Equal(t, 409, infraerrors.Code(err))
+			require.Equal(t, "PAYMENT_STATUS_UNKNOWN", infraerrors.Reason(err))
+			require.Nil(t, response)
+			require.False(t, svc.hasAuditLog(ctx, order.ID, "ORDER_CREATED"))
+			got, err := svc.entClient.PaymentOrder.Get(ctx, order.ID)
+			require.NoError(t, err)
+			require.Equal(t, status, got.Status)
+			require.Nil(t, got.PayURL)
+			if got.PaidAt != nil {
+				require.Equal(t, "webhook-trade", got.PaymentTradeNo)
+			}
+		})
+	}
+}
+
+func TestPaymentConfirmedWhenProviderRejectsConcurrentClose(t *testing.T) {
+	for _, action := range []string{"cancel", "expiry"} {
+		t.Run(action, func(t *testing.T) {
+			ctx := t.Context()
+			svc, order, provider := pendingLifecycleOrder(t)
+			users := &mockUserRepo{getByIDUser: &User{ID: order.UserID, Email: order.UserEmail, Username: order.UserName}}
+			users.updateBalanceFn = func(_ context.Context, id int64, amount float64) error {
+				require.Equal(t, order.UserID, id)
+				users.getByIDUser.Balance += amount
+				return nil
+			}
+			redeems := &paymentOrderLifecycleRedeemRepo{codesByCode: map[string]*RedeemCode{
+				order.RechargeCode: {ID: 1, Code: order.RechargeCode, Type: RedeemTypeBalance, Value: order.Amount, Status: StatusUnused},
+			}}
+			svc.redeemService = NewRedeemService(redeems, users, nil, nil, nil, svc.entClient, nil, nil)
+			svc.userRepo = users
+			provider.onCancel = func() error {
+				// Payment reached the gateway after QueryOrder and before CancelPayment.
+				provider.resp = &payment.QueryOrderResponse{Status: payment.ProviderStatusPaid, Amount: order.PayAmount, TradeNo: "paid-during-close"}
+				return errors.New("order already paid")
+			}
+			if action == "expiry" {
+				_, err := svc.entClient.PaymentOrder.UpdateOneID(order.ID).
+					SetExpiresAt(time.Now().Add(-paymentExpiryQueryRetryWindow - time.Minute)).Save(ctx)
+				require.NoError(t, err)
+				expired, err := svc.ExpireTimedOutOrders(ctx)
+				require.NoError(t, err)
+				require.Zero(t, expired)
+			} else {
+				outcome, err := svc.CancelOrder(ctx, order.ID, order.UserID)
+				require.NoError(t, err)
+				require.Equal(t, checkPaidResultAlreadyPaid, outcome)
+			}
+			require.Equal(t, 1, provider.cancelCalls)
+			got, err := svc.entClient.PaymentOrder.Get(ctx, order.ID)
+			require.NoError(t, err)
+			require.Equal(t, OrderStatusCompleted, got.Status)
+			require.NotNil(t, got.PaidAt)
+			require.Equal(t, "paid-during-close", got.PaymentTradeNo)
+			require.Equal(t, order.Amount, users.getByIDUser.Balance)
+			require.Len(t, redeems.useCalls, 1)
+		})
+	}
+}
+
+func TestPriorPaidValidationFailureBlocksLaterClose(t *testing.T) {
+	for _, next := range []string{"pending", "closed", "timeout", "during close"} {
+		t.Run(next, func(t *testing.T) {
+			ctx := t.Context()
+			svc, order, provider := pendingLifecycleOrder(t)
+			if next == "during close" {
+				provider.onCancel = func() error {
+					// A verified payment callback lost amount validation while
+					// the cancellation was in flight. Its audit must win the CAS.
+					err := svc.HandlePaymentNotification(ctx, &payment.PaymentNotification{
+						OrderID: order.OutTradeNo, TradeNo: "paid-with-mismatch",
+						Status: payment.ProviderStatusSuccess, Amount: order.PayAmount + 10,
+					}, provider.ProviderKey())
+					require.Error(t, err)
+					return nil
+				}
+			} else {
+				paidAmount := order.PayAmount + 10
+				if next == "pending" {
+					paidAmount = 0
+				}
+				provider.resp = &payment.QueryOrderResponse{Status: payment.ProviderStatusPaid, Amount: paidAmount}
+				require.Equal(t, checkPaidResultPaidUnfulfilled, svc.reconcilePaid(ctx, order))
+				provider.resp = &payment.QueryOrderResponse{Status: payment.ProviderStatusPending}
+			}
+			if next == "timeout" {
+				provider.queryErr = errors.New("synthetic gateway unavailable")
+				_, err := svc.entClient.PaymentOrder.UpdateOneID(order.ID).
+					SetExpiresAt(time.Now().Add(-paymentExpiryQueryRetryWindow - time.Minute)).Save(ctx)
+				require.NoError(t, err)
+				expired, err := svc.ExpireTimedOutOrders(ctx)
+				require.NoError(t, err)
+				require.Zero(t, expired)
+			} else {
+				if next == "closed" {
+					provider.resp.Status = payment.ProviderStatusFailed
+				}
+				outcome, err := svc.CancelOrder(ctx, order.ID, order.UserID)
+				require.Equal(t, 409, infraerrors.Code(err))
+				require.Equal(t, "PAYMENT_STATUS_UNKNOWN", infraerrors.Reason(err))
+				require.Empty(t, outcome)
+			}
+			if next != "during close" {
+				require.Zero(t, provider.cancelCalls)
+			}
+			got, err := svc.entClient.PaymentOrder.Get(ctx, order.ID)
+			require.NoError(t, err)
+			require.Equal(t, OrderStatusPending, got.Status)
+			require.Nil(t, got.PaidAt)
+			require.False(t, svc.hasAuditLog(ctx, order.ID, "ORDER_CANCELLED"))
+			require.False(t, svc.hasAuditLog(ctx, order.ID, "ORDER_EXPIRED"))
+		})
+	}
 }

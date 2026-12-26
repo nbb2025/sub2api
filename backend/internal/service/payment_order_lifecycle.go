@@ -11,21 +11,25 @@ import (
 	dbent "github.com/Wei-Shaw/sub2api/ent"
 	"github.com/Wei-Shaw/sub2api/ent/paymentauditlog"
 	"github.com/Wei-Shaw/sub2api/ent/paymentorder"
+	"github.com/Wei-Shaw/sub2api/ent/predicate"
 	"github.com/Wei-Shaw/sub2api/internal/payment"
 	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/servertiming"
+
+	entsql "entgo.io/ent/dialect/sql"
 )
 
 // --- Cancel & Expire ---
 
 // Cancel rate limit configuration constants.
 const (
-	rateLimitUnitDay           = "day"
-	rateLimitUnitMinute        = "minute"
-	rateLimitUnitHour          = "hour"
-	rateLimitModeFixed         = "fixed"
-	checkPaidResultAlreadyPaid = "already_paid"
-	checkPaidResultCancelled   = "cancelled"
+	rateLimitUnitDay               = "day"
+	rateLimitUnitMinute            = "minute"
+	rateLimitUnitHour              = "hour"
+	rateLimitModeFixed             = "fixed"
+	checkPaidResultAlreadyPaid     = "already_paid"
+	checkPaidResultPaidUnfulfilled = "paid_unfulfilled"
+	checkPaidResultCancelled       = "cancelled"
 	// checkPaidResultQueryFailed means the upstream status is unknown: the
 	// order may already be paid, so expiry must not close it yet.
 	checkPaidResultQueryFailed = "query_failed"
@@ -130,29 +134,65 @@ func (s *PaymentService) AdminCancelOrder(ctx context.Context, orderID int64) (s
 	return s.cancelCore(ctx, o, OrderStatusCancelled, "admin", "admin cancelled order")
 }
 
+// Payment validation can leave a paid order PENDING. Check its indexed audit
+// evidence both before contacting the gateway to close and in the final UPDATE,
+// even if a later gateway lookup fails beyond the normal expiry retry window.
+func cancellablePaymentOrder(id int64) predicate.PaymentOrder {
+	return paymentorder.And(
+		paymentorder.IDEQ(id), paymentorder.StatusEQ(OrderStatusPending), paymentorder.PaidAtIsNil(),
+		func(s *entsql.Selector) {
+			audit := entsql.Table(paymentauditlog.Table)
+			s.Where(entsql.NotExists(entsql.Select(audit.C(paymentauditlog.FieldOrderID)).From(audit).Where(entsql.And(
+				entsql.EQ(audit.C(paymentauditlog.FieldOrderID), strconv.FormatInt(id, 10)),
+				entsql.In(audit.C(paymentauditlog.FieldAction), "PAYMENT_INVALID_AMOUNT", "PAYMENT_AMOUNT_MISMATCH", "PAYMENT_PROVIDER_METADATA_MISMATCH"),
+			))))
+		},
+	)
+}
+
 func (s *PaymentService) cancelCore(ctx context.Context, o *dbent.PaymentOrder, fs, op, ad string) (string, error) {
+	if o.PaidAt != nil {
+		return checkPaidResultAlreadyPaid, nil
+	}
 	if o.PaymentTradeNo != "" || o.PaymentType != "" {
 		switch s.checkPaid(ctx, o) {
-		case checkPaidResultAlreadyPaid:
+		case checkPaidResultAlreadyPaid, checkPaidResultPaidUnfulfilled:
 			return checkPaidResultAlreadyPaid, nil
 		case checkPaidResultQueryFailed:
-			if fs == OrderStatusExpired && time.Since(o.ExpiresAt) < paymentExpiryQueryRetryWindow {
+			if fs != OrderStatusExpired {
+				return s.unconfirmedCancellation(ctx, o.ID)
+			}
+			if time.Since(o.ExpiresAt) < paymentExpiryQueryRetryWindow {
 				return checkPaidResultQueryFailed, nil
 			}
 		}
 	}
-	c, err := s.entClient.PaymentOrder.Update().Where(paymentorder.IDEQ(o.ID), paymentorder.StatusEQ(OrderStatusPending)).SetStatus(fs).Save(ctx)
+	c, err := s.entClient.PaymentOrder.Update().Where(cancellablePaymentOrder(o.ID)).SetStatus(fs).Save(ctx)
 	if err != nil {
 		return "", fmt.Errorf("update order status: %w", err)
 	}
-	if c > 0 {
-		auditAction := "ORDER_CANCELLED"
-		if fs == OrderStatusExpired {
-			auditAction = "ORDER_EXPIRED"
-		}
-		s.writeAuditLog(ctx, o.ID, auditAction, op, map[string]any{"detail": ad})
+	if c == 0 {
+		// A webhook or another cancellation may have won while the gateway was busy.
+		return s.unconfirmedCancellation(ctx, o.ID)
 	}
+	auditAction := "ORDER_CANCELLED"
+	if fs == OrderStatusExpired {
+		auditAction = "ORDER_EXPIRED"
+	}
+	s.writeAuditLog(ctx, o.ID, auditAction, op, map[string]any{"detail": ad})
 	return checkPaidResultCancelled, nil
+}
+
+func (s *PaymentService) unconfirmedCancellation(ctx context.Context, orderID int64) (string, error) {
+	current, err := s.entClient.PaymentOrder.Get(ctx, orderID)
+	if err != nil {
+		return "", fmt.Errorf("reload order after cancellation: %w", err)
+	}
+	if current.PaidAt != nil || current.Status == OrderStatusPaid || current.Status == OrderStatusRecharging ||
+		current.Status == OrderStatusCompleted || psIsRefundStatus(current.Status) {
+		return checkPaidResultAlreadyPaid, nil
+	}
+	return "", infraerrors.Conflict("PAYMENT_STATUS_UNKNOWN", "cancellation could not be confirmed, check the original order")
 }
 
 func (s *PaymentService) checkPaid(ctx context.Context, o *dbent.PaymentOrder) string {
@@ -166,20 +206,21 @@ func (s *PaymentService) reconcilePaid(ctx context.Context, o *dbent.PaymentOrde
 func (s *PaymentService) checkPaidWithOptions(ctx context.Context, o *dbent.PaymentOrder, opts checkPaidOptions) string {
 	prov, err := s.getOrderProvider(ctx, o)
 	if err != nil {
-		return ""
+		return checkPaidResultQueryFailed
 	}
 	queryRef := paymentOrderQueryReference(o, prov)
 	if queryRef == "" {
-		return ""
+		return checkPaidResultQueryFailed
 	}
 	finishProviderCall := servertiming.ObserveDependency(ctx, "payment")
 	resp, err := prov.QueryOrder(ctx, queryRef)
 	finishProviderCall()
-	if err != nil {
+	if err != nil || resp == nil {
 		slog.Warn("query upstream failed", "orderID", o.ID, "error", err)
 		return checkPaidResultQueryFailed
 	}
-	if resp.Status == payment.ProviderStatusPaid {
+	switch resp.Status {
+	case payment.ProviderStatusPaid:
 		if !isValidProviderAmount(resp.Amount) {
 			s.writeAuditLog(ctx, o.ID, "PAYMENT_INVALID_AMOUNT", prov.ProviderKey(), map[string]any{
 				"expected": o.PayAmount,
@@ -190,35 +231,53 @@ func (s *PaymentService) checkPaidWithOptions(ctx context.Context, o *dbent.Paym
 			slog.Warn("query upstream returned invalid paid amount", "orderID", o.ID, "queryRef", queryRef, "paid", resp.Amount)
 			retriedResp, retryOK := requeryPaidOrderOnce(ctx, prov, queryRef)
 			if !retryOK {
-				return ""
+				return checkPaidResultPaidUnfulfilled
 			}
 			resp = retriedResp
 		}
 		notificationTradeNo := o.PaymentTradeNo
 		if upstreamTradeNo := strings.TrimSpace(resp.TradeNo); paymentOrderShouldPersistUpstreamTradeNo(queryRef, upstreamTradeNo, notificationTradeNo) {
-			if _, updateErr := s.entClient.PaymentOrder.Update().
-				Where(paymentorder.IDEQ(o.ID)).
-				SetPaymentTradeNo(upstreamTradeNo).
-				Save(ctx); updateErr != nil {
-				slog.Error("persist upstream trade no during checkPaid failed", "orderID", o.ID, "tradeNo", upstreamTradeNo, "error", updateErr)
-			} else {
-				o.PaymentTradeNo = upstreamTradeNo
-			}
+			// toPaid persists the trade number atomically after validation. Writing
+			// here would overwrite a concurrent webhook and its fulfillment lease.
 			notificationTradeNo = upstreamTradeNo
 		}
 		if err := s.HandlePaymentNotification(ctx, &payment.PaymentNotification{TradeNo: notificationTradeNo, OrderID: o.OutTradeNo, Amount: resp.Amount, Status: payment.ProviderStatusSuccess, Metadata: resp.Metadata}, prov.ProviderKey()); err != nil {
 			slog.Error("fulfillment failed during checkPaid", "orderID", o.ID, "error", err)
-			// Still return already_paid — order was paid, fulfillment can be retried
+			// Upstream confirmed payment so callers must not cancel or expire the order,
+			// while reconciliation must not count an unfulfilled order as recovered.
+			return checkPaidResultPaidUnfulfilled
 		}
 		return checkPaidResultAlreadyPaid
+	case payment.ProviderStatusRefunded:
+		return checkPaidResultPaidUnfulfilled
+	case payment.ProviderStatusFailed:
+		return "" // Already closed upstream.
+	case payment.ProviderStatusPending:
+		// Only an explicitly pending payment can be closed upstream.
+	default:
+		return checkPaidResultQueryFailed
 	}
 	if !opts.cancelIfUnpaid {
 		return ""
 	}
 	if cp, ok := prov.(payment.CancelableProvider); ok {
+		pending, err := s.entClient.PaymentOrder.Query().Where(cancellablePaymentOrder(o.ID)).Exist(ctx)
+		if err != nil || !pending {
+			return checkPaidResultQueryFailed
+		}
 		finishProviderCall := servertiming.ObserveDependency(ctx, "payment")
-		_ = cp.CancelPayment(ctx, queryRef)
+		err = cp.CancelPayment(ctx, queryRef)
 		finishProviderCall()
+		if err != nil {
+			slog.Warn("close upstream order failed", "orderID", o.ID, "error", err)
+			// The gateway can reject a close because payment won after the
+			// initial query. Recheck without sending another close request.
+			switch result := s.reconcilePaid(ctx, o); result {
+			case checkPaidResultAlreadyPaid, checkPaidResultPaidUnfulfilled:
+				return result
+			}
+			return checkPaidResultQueryFailed
+		}
 	}
 	return ""
 }
@@ -306,7 +365,7 @@ func (s *PaymentService) VerifyOrderByOutTradeNo(ctx context.Context, outTradeNo
 	// Only verify orders that are still pending or recently expired
 	if o.Status == OrderStatusPending || o.Status == OrderStatusExpired {
 		result := s.reconcilePaid(ctx, o)
-		if result == checkPaidResultAlreadyPaid {
+		if result == checkPaidResultAlreadyPaid || result == checkPaidResultPaidUnfulfilled {
 			// Reload order to get updated status
 			o, err = s.entClient.PaymentOrder.Get(ctx, o.ID)
 			if err != nil {
@@ -343,13 +402,20 @@ func (s *PaymentService) ReconcilePendingPaymentOrders(ctx context.Context) (int
 		return 0, fmt.Errorf("query pending payment orders: %w", err)
 	}
 
-	recovered := 0
+	var acknowledged []int64
 	for _, order := range orders {
 		if s.reconcilePaid(ctx, order) == checkPaidResultAlreadyPaid {
-			recovered++
+			acknowledged = append(acknowledged, order.ID)
 		}
 	}
-	return recovered, nil
+	if len(acknowledged) == 0 {
+		return 0, nil
+	}
+	// Acknowledging a notification can also mean that an unsupported order
+	// was marked FAILED or that another worker is still fulfilling it.
+	return s.entClient.PaymentOrder.Query().Where(
+		paymentorder.IDIn(acknowledged...), paymentorder.StatusEQ(OrderStatusCompleted),
+	).Count(ctx)
 }
 
 // VerifyOrderPublic returns the currently persisted public order state without
@@ -409,7 +475,7 @@ func (s *PaymentService) ExpireTimedOutOrders(ctx context.Context) (int, error) 
 			slog.Warn("upstream query failed, keeping order pending for the next expiry run", "orderID", o.ID)
 			continue
 		}
-		if outcome != "" {
+		if outcome == checkPaidResultCancelled {
 			n++
 		}
 	}

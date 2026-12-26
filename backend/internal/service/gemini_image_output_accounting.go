@@ -1,6 +1,7 @@
 package service
 
 import (
+	"bytes"
 	"strings"
 
 	"github.com/gin-gonic/gin"
@@ -22,6 +23,9 @@ const geminiImageOutputCounterKey = "gemini_image_output_counter"
 //     不构成回退。
 type geminiImageOutputCounter struct {
 	count int
+	// 仅原生接口读取。兼容协议可能在转换中丢失图片，仍按旧规则兜底。
+	nativeSeen      bool
+	nativeUncertain bool
 }
 
 // beginGeminiImageOutputObservation 在每次 Forward 开头重置计数器。
@@ -66,6 +70,47 @@ func observedGeminiImageOutputs(c *gin.Context) int {
 		return 0
 	}
 	return counter.count
+}
+
+// observeNativePayload 只用原始响应证明「没有图片」。不能用聚合器合成的
+// 空对象证明上游无图，也不能用某个原始分片的图数提高聚合路径的收费。
+func (counter *geminiImageOutputCounter) observeNativePayload(payload []byte, buffered bool) {
+	if counter == nil || counter.count > 0 || counter.nativeUncertain {
+		return
+	}
+	counter.nativeSeen = true
+	payload = bytes.TrimSpace(payload)
+	if len(payload) == 0 {
+		return // 已读完的空 HTTP 正文
+	}
+	if !gjson.ValidBytes(payload) {
+		counter.nativeUncertain = true
+		return
+	}
+	root := gjson.ParseBytes(payload)
+	check := func(item gjson.Result, checkImage bool) bool {
+		if inner := item.Get("response"); inner.IsObject() {
+			item, checkImage = inner, true
+		}
+		if !item.IsObject() {
+			return false
+		}
+		recognized := item.Get("candidates").IsArray() || item.Get("promptFeedback").IsObject() ||
+			item.Get("prompt_feedback").IsObject() || item.Get("usageMetadata").IsObject() ||
+			item.Get("usage_metadata").IsObject() || isGeminiEmptyResponseObject(item)
+		if !recognized {
+			return false
+		}
+		return !checkImage || countGeminiImageOutputs([]byte(item.Raw)) == 0
+	}
+	if root.IsArray() {
+		root.ForEach(func(_, item gjson.Result) bool {
+			counter.nativeUncertain = !check(item, true)
+			return !counter.nativeUncertain
+		})
+	} else {
+		counter.nativeUncertain = !check(root, buffered)
+	}
 }
 
 // resolveGeminiImageCount 决定本次请求按几张图计费。

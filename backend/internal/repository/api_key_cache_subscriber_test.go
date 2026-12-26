@@ -17,6 +17,7 @@ func TestAPIKeyCacheSubscriber_BlocksUntilContextCancellation(t *testing.T) {
 	defer func() { _ = client.Close() }()
 	cache := NewAPIKeyCache(client)
 	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
 	received := make(chan string, 1)
 	returned := make(chan error, 1)
 	go func() {
@@ -24,8 +25,15 @@ func TestAPIKeyCacheSubscriber_BlocksUntilContextCancellation(t *testing.T) {
 	}()
 
 	var value string
+	var published bool
 	require.Eventually(t, func() bool {
-		require.NoError(t, client.Publish(context.Background(), authCacheInvalidateChannel, "hash").Err())
+		// Retry only until Redis accepts a delivery. Repeated sends while the
+		// callback is pending can block it on the single-slot received channel.
+		if !published {
+			n, err := client.Publish(context.Background(), authCacheInvalidateChannel, "hash").Result()
+			require.NoError(t, err)
+			published = n > 0
+		}
 		select {
 		case value = <-received:
 			return true
