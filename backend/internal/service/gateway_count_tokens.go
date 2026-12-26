@@ -30,7 +30,7 @@ func (s *GatewayService) ForwardCountTokens(ctx context.Context, c *gin.Context,
 		return nil
 	}
 
-	if err := prepareAnthropicMessagesRequest(parsed, account); err != nil {
+	if err := s.prepareAnthropicMessagesRequest(ctx, parsed, account); err != nil {
 		s.countTokensError(c, http.StatusBadRequest, "invalid_request_error", err.Error())
 		return err
 	}

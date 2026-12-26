@@ -868,6 +868,35 @@ func (s *SettingService) IsUngroupedKeySchedulingAllowed(ctx context.Context) bo
 	return value == "true"
 }
 
+type Claude56ThinkingSettings struct {
+	ConvertDisabled bool `json:"convert_disabled"`
+	RepairDisplay   bool `json:"repair_display"`
+}
+
+func (s *SettingService) GetClaude56ThinkingSettings(ctx context.Context) (Claude56ThinkingSettings, error) {
+	var settings Claude56ThinkingSettings
+	value, err := s.settingRepo.GetValue(ctx, SettingKeyClaude56Thinking)
+	if errors.Is(err, ErrSettingNotFound) || (err == nil && value == "") {
+		return settings, nil
+	}
+	if err != nil {
+		return settings, fmt.Errorf("get Claude 5.6 thinking settings: %w", err)
+	}
+	if err := json.Unmarshal([]byte(value), &settings); err != nil {
+		// Unmarshal may have populated one flag before failing on the other.
+		return Claude56ThinkingSettings{}, fmt.Errorf("decode Claude 5.6 thinking settings: %w", err)
+	}
+	return settings, nil
+}
+
+func (s *SettingService) SetClaude56ThinkingSettings(ctx context.Context, settings Claude56ThinkingSettings) error {
+	data, err := json.Marshal(settings)
+	if err != nil {
+		return err
+	}
+	return s.settingRepo.Set(ctx, SettingKeyClaude56Thinking, string(data))
+}
+
 // GetRectifierSettings 获取请求整流器配置
 func (s *SettingService) GetRectifierSettings(ctx context.Context) (*RectifierSettings, error) {
 	value, err := s.settingRepo.GetValue(ctx, SettingKeyRectifierSettings)

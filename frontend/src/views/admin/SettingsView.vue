@@ -750,6 +750,8 @@
               </template>
             </div>
           </div>
+          <Claude56ThinkingSettings />
+
           <!-- Beta Policy Settings -->
           <div class="card">
             <div
@@ -9021,6 +9023,7 @@ import ProxySelector from "@/components/common/ProxySelector.vue";
 import ImageUpload from "@/components/common/ImageUpload.vue";
 import BackupSettings from "@/views/admin/BackupView.vue";
 import EmailTemplateEditor from "@/views/admin/settings/EmailTemplateEditor.vue";
+import Claude56ThinkingSettings from "@/views/admin/settings/Claude56ThinkingSettings.vue";
 import RechargeBonusTierEditor from "@/components/admin/settings/RechargeBonusTierEditor.vue";
 import {
   normalizeRechargeBonusMode,

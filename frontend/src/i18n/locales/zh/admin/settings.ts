@@ -1154,6 +1154,18 @@ export default {
         saved: '整流器设置保存成功',
         saveFailed: '保存整流器设置失败'
       },
+      claude56Thinking: {
+        title: 'Claude 5.6 参数兼容',
+        description: '仅适用于通过 Anthropic API Key 转发的 Opus 5.6 和 Sonnet 5.6 对话及 Token 计数。两项默认关闭，独立于请求整流器。',
+        convertDisabled: '兼容旧客户端的关闭思考请求',
+        convertDisabledHint: '开启后，将 disabled 改为 adaptive 并隐藏摘要。模型仍会思考，可能产生思考费用。关闭时拒绝此类请求并返回 400。',
+        repairDisplay: '修正无效的摘要显示参数',
+        repairDisplayHint: '开启后，将 adaptive 模式下无效的 display 改为 omitted。保留未指定的显示方式、summarized、omitted 和 updates。',
+        loadFailed: '无法读取 Claude 5.6 兼容设置',
+        retry: '重新加载',
+        saved: '已保存 Claude 5.6 兼容设置',
+        saveFailed: '保存 Claude 5.6 兼容设置失败'
+      },
       betaPolicy: {
         title: 'Beta 策略',
         description: '配置转发 Anthropic API 请求时如何处理 Beta 特性。仅适用于 /v1/messages 接口。',

@@ -6,7 +6,10 @@ import (
 	"fmt"
 	"net/http"
 
+	"github.com/Wei-Shaw/sub2api/internal/pkg/claude"
 	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/openai"
+	middleware2 "github.com/Wei-Shaw/sub2api/internal/server/middleware"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/gin-gonic/gin"
 )
@@ -64,7 +67,11 @@ func writeOpenAIModelsResponse(c *gin.Context, manifest *service.OpenAIModelsRes
 // Both discovery endpoints consume the same final catalogue, after group/platform
 // selection and allowlist filtering. Preserve every field on the selected entry.
 func writeModelsListResponse(c *gin.Context, models any) {
-	response := gin.H{"object": "list", "data": models}
+	var group *service.Group
+	if key, ok := middleware2.GetAPIKeyFromContext(c); ok && key != nil {
+		group = key.Group
+	}
+	response := gin.H{"object": "list", "data": modelListWithThinkingLevels(models, group)}
 	if c.Param("model") == "" {
 		c.JSON(http.StatusOK, response)
 		return
@@ -75,6 +82,34 @@ func writeModelsListResponse(c *gin.Context, models any) {
 		return
 	}
 	writeRetrievedModel(c, body)
+}
+
+// Decorate only these two wire formats. Leave global default slices and other
+// providers' model shapes untouched, including for single-model retrieval.
+func modelListWithThinkingLevels(models any, group *service.Group) any {
+	switch items := models.(type) {
+	case []openai.Model:
+		type item struct {
+			openai.Model
+			ThinkingLevels []string `json:"thinking_levels,omitzero"`
+		}
+		out := make([]item, len(items))
+		for i, model := range items {
+			out[i] = item{model, service.CatalogThinkingLevels(model.ID, group)}
+		}
+		return out
+	case []claude.Model:
+		type item struct {
+			claude.Model
+			ThinkingLevels []string `json:"thinking_levels,omitzero"`
+		}
+		out := make([]item, len(items))
+		for i, model := range items {
+			out[i] = item{model, service.CatalogThinkingLevels(model.ID, group)}
+		}
+		return out
+	}
+	return models
 }
 
 func writeRetrievedModel(c *gin.Context, body []byte) {

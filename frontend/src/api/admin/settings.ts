@@ -1508,6 +1508,28 @@ export async function updateRectifierSettings(
   return data;
 }
 
+export interface Claude56ThinkingSettings {
+  convert_disabled: boolean;
+  repair_display: boolean;
+}
+
+export async function getClaude56ThinkingSettings(): Promise<Claude56ThinkingSettings> {
+  const { data } = await apiClient.get<Claude56ThinkingSettings>(
+    "/admin/settings/claude56-thinking",
+  );
+  return data;
+}
+
+export async function updateClaude56ThinkingSettings(
+  settings: Claude56ThinkingSettings,
+): Promise<Claude56ThinkingSettings> {
+  const { data } = await apiClient.put<Claude56ThinkingSettings>(
+    "/admin/settings/claude56-thinking",
+    settings,
+  );
+  return data;
+}
+
 // ==================== OpenAI Fast Policy Settings ====================
 
 /**
@@ -1665,6 +1687,8 @@ export const settingsAPI = {
   updateStreamTimeoutSettings,
   getRectifierSettings,
   updateRectifierSettings,
+  getClaude56ThinkingSettings,
+  updateClaude56ThinkingSettings,
   getBetaPolicySettings,
   updateBetaPolicySettings,
   getWebSearchEmulationConfig,

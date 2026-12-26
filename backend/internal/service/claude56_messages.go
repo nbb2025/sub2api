@@ -1,6 +1,8 @@
 package service
 
 import (
+	"context"
+
 	"github.com/Wei-Shaw/sub2api/internal/pkg/claude"
 	"github.com/tidwall/gjson"
 	"github.com/tidwall/sjson"
@@ -8,7 +10,7 @@ import (
 
 // Both Messages and count_tokens must prepare the same per-account body before
 // validation, including API key passthrough. Keep Bedrock's own mode handling.
-func prepareAnthropicMessagesRequest(parsed *ParsedRequest, account *Account) error {
+func (s *GatewayService) prepareAnthropicMessagesRequest(ctx context.Context, parsed *ParsedRequest, account *Account) error {
 	if account == nil || account.Platform != PlatformAnthropic {
 		return nil
 	}
@@ -19,8 +21,8 @@ func prepareAnthropicMessagesRequest(parsed *ParsedRequest, account *Account) er
 		}
 	} else if account.Type == AccountTypeAPIKey {
 		model = account.GetMappedModel(model)
-		if claude.Claude56ModelID(model) != "" {
-			if err := normalizeClaude56Thinking(parsed); err != nil {
+		if claude.Claude56ModelID(model) != "" && s.settingService != nil {
+			if err := s.settingService.normalizeClaude56Thinking(ctx, parsed); err != nil {
 				return err
 			}
 		}
@@ -28,32 +30,42 @@ func prepareAnthropicMessagesRequest(parsed *ParsedRequest, account *Account) er
 	return validateClaude55Request(parsed.Body.Bytes(), model)
 }
 
-// Claude 5.6 cannot disable reasoning. For legacy clients that ask to turn it
-// off, suppress the summary. Never expose a summary for an unknown display
-// value. Leave absent display, valid modes, effort and signed history intact.
-func normalizeClaude56Thinking(parsed *ParsedRequest) error {
+// Only consult the settings store for a legacy request. A failed read must
+// never opt someone into reasoning or change how the summary is displayed.
+func (s *SettingService) normalizeClaude56Thinking(ctx context.Context, parsed *ParsedRequest) error {
 	body := parsed.Body.Bytes()
 	thinking := gjson.GetBytes(body, "thinking")
 	if !thinking.IsObject() {
 		return nil
 	}
 	raw := thinking.Raw
-	switch thinking.Get("type").String() {
-	case "adaptive":
+	mode := thinking.Get("type").String()
+	if mode == "adaptive" {
 		display := thinking.Get("display")
-		if !display.Exists() || (display.Type == gjson.String && (display.Str == "summarized" || display.Str == "omitted")) {
+		// The provider checks the beta header for updates. Do not fabricate it
+		// or replace a supported display mode with a hidden summary.
+		if !display.Exists() || (display.Type == gjson.String && (display.Str == "summarized" || display.Str == "omitted" || display.Str == "updates")) {
 			return nil
 		}
-	case "disabled":
-		var err error
+	} else if mode != "disabled" {
+		return nil
+	}
+	settings, err := s.GetClaude56ThinkingSettings(ctx)
+	if err != nil {
+		return nil
+	}
+	if mode == "disabled" {
+		if !settings.ConvertDisabled {
+			return nil
+		}
 		raw, err = sjson.Set(raw, "type", "adaptive")
 		if err != nil {
 			return err
 		}
-	default:
+	} else if !settings.RepairDisplay {
 		return nil
 	}
-	raw, err := sjson.Set(raw, "display", "omitted")
+	raw, err = sjson.Set(raw, "display", "omitted")
 	if err != nil {
 		return err
 	}

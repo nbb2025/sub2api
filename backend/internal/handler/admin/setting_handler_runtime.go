@@ -281,6 +281,35 @@ func (h *SettingHandler) GetStreamTimeoutSettings(c *gin.Context) {
 	})
 }
 
+func (h *SettingHandler) GetClaude56ThinkingSettings(c *gin.Context) {
+	settings, err := h.settingService.GetClaude56ThinkingSettings(c.Request.Context())
+	if err != nil {
+		response.ErrorFrom(c, err)
+		return
+	}
+	response.Success(c, settings)
+}
+
+func (h *SettingHandler) UpdateClaude56ThinkingSettings(c *gin.Context) {
+	var req struct {
+		ConvertDisabled *bool `json:"convert_disabled" binding:"required"`
+		RepairDisplay   *bool `json:"repair_display" binding:"required"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil {
+		response.BadRequest(c, "convert_disabled and repair_display must both be booleans")
+		return
+	}
+	settings := service.Claude56ThinkingSettings{
+		ConvertDisabled: *req.ConvertDisabled,
+		RepairDisplay:   *req.RepairDisplay,
+	}
+	if err := h.settingService.SetClaude56ThinkingSettings(c.Request.Context(), settings); err != nil {
+		response.ErrorFrom(c, err)
+		return
+	}
+	response.Success(c, settings)
+}
+
 // GetRectifierSettings 获取请求整流器配置
 // GET /api/v1/admin/settings/rectifier
 func (h *SettingHandler) GetRectifierSettings(c *gin.Context) {

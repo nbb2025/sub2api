@@ -50,7 +50,7 @@ func filterRetiredOpenAIModelIDs(accounts []Account, models []string) []string {
 // Entries must already use client-visible names, not raw upstream IDs. Resolve
 // each public name exactly as routing does, after projection and before the
 // final client ETag is calculated. Preserve unknown fields.
-func filterRetiredOpenAIPublicModelsBody(body []byte, accounts []Account, codex bool) ([]byte, bool, error) {
+func filterPublicOpenAIModelsBody(body []byte, accounts []Account, group *Group, codex bool) ([]byte, bool, error) {
 	field, idField := "data", "id"
 	if codex {
 		field, idField = "models", "slug"
@@ -60,17 +60,33 @@ func filterRetiredOpenAIPublicModelsBody(body []byte, accounts []Account, codex 
 		return nil, false, err
 	}
 	filtered := make([]json.RawMessage, 0, len(entries))
+	changed := false
 	for _, raw := range entries {
 		var entry map[string]json.RawMessage
 		var id string
 		if json.Unmarshal(raw, &entry) == nil {
 			_ = json.Unmarshal(entry[idField], &id)
 		}
-		if !openAIModelRetiredForAccounts(accounts, id) {
-			filtered = append(filtered, raw)
+		if openAIModelRetiredForAccounts(accounts, id) {
+			changed = true
+			continue
 		}
+		target := id
+		if len(accounts) == 1 && !accounts[0].IsOpenAIPassthroughEnabled() {
+			target = accounts[0].GetMappedModel(id)
+		} else if len(accounts) > 1 && (entry["thinking_levels"] != nil || CatalogThinkingLevels(id, nil) != nil) {
+			target = uniqueCodexMappedModel(accounts, PlatformOpenAI, id)
+		}
+		if limitPublicThinkingLevels(entry, id, target, group, codex) {
+			raw, err = json.Marshal(entry)
+			if err != nil {
+				return nil, false, err
+			}
+			changed = true
+		}
+		filtered = append(filtered, raw)
 	}
-	if len(filtered) == len(entries) {
+	if !changed {
 		return body, false, nil
 	}
 	envelope[field], err = json.Marshal(filtered)

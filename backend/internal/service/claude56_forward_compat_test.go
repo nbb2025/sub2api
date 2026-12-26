@@ -18,11 +18,13 @@ import (
 func TestClaude56ForwardThinkingCompatibility(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	const (
-		sonnet = "claude-sonnet-5-6"
-		opus   = "claude-opus-5-6"
-		hidden = `{"type":"adaptive","display":"omitted"}`
-		shown  = `{"type":"adaptive","display":"summarized"}`
-		off    = `{"type":"disabled"}`
+		sonnet  = "claude-sonnet-5-6"
+		opus    = "claude-opus-5-6"
+		hidden  = `{"type":"adaptive","display":"omitted"}`
+		shown   = `{"type":"adaptive","display":"summarized"}`
+		off     = `{"type":"disabled"}`
+		updates = `{"type":"adaptive","display":"updates"}`
+		beta    = "thinking-display-updates-2026-08-18"
 	)
 	for _, mode := range []string{"regular", "passthrough"} {
 		for _, tc := range []struct {
@@ -36,6 +38,7 @@ func TestClaude56ForwardThinkingCompatibility(t *testing.T) {
 			{"mapped disabled", "public-model", opus, off, hidden},
 			{"keep summarized", sonnet, sonnet, shown, shown},
 			{"keep omitted", opus, opus, hidden, hidden},
+			{"keep beta updates", opus, opus, updates, updates},
 			{"keep unspecified", opus, opus, `{"type":"adaptive"}`, `{"type":"adaptive"}`},
 			{"mapped away from 5.6", sonnet, "claude-sonnet-4-5", off, off},
 		} {
@@ -53,12 +56,15 @@ func TestClaude56ForwardThinkingCompatibility(t *testing.T) {
 				c, _ := gin.CreateTestContext(rec)
 				c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(body))
 				c.Request.Header.Set("User-Agent", "litellm/1.99.1")
+				if tc.thinking == updates {
+					c.Request.Header.Set("Anthropic-Beta", beta)
+				}
 				upstream := &anthropicHTTPUpstreamRecorder{resp: &http.Response{
 					StatusCode: http.StatusOK,
 					Header:     http.Header{"Content-Type": []string{"application/json"}},
 					Body:       io.NopCloser(strings.NewReader(`{"id":"msg_1","type":"message","usage":{"input_tokens":5,"output_tokens":3}}`)),
 				}}
-				svc := &GatewayService{cfg: &config.Config{}, httpUpstream: upstream, rateLimitService: &RateLimitService{}}
+				svc := &GatewayService{cfg: &config.Config{}, httpUpstream: upstream, rateLimitService: &RateLimitService{}, settingService: claude56TestSettings(t, true, true)}
 				result, err := svc.Forward(t.Context(), c, account, parsed)
 				require.NoError(t, err)
 				require.NotNil(t, result)
@@ -70,7 +76,37 @@ func TestClaude56ForwardThinkingCompatibility(t *testing.T) {
 				require.Equal(t, "high", sent.Get("output_config.effort").String())
 				require.JSONEq(t, messages, sent.Get("messages").Raw)
 				require.JSONEq(t, tc.want, sent.Get("thinking").Raw)
+				if tc.thinking == updates {
+					require.Contains(t, getHeaderRaw(upstream.lastReq.Header, "anthropic-beta"), beta)
+				}
 			})
+		}
+	}
+}
+
+func TestClaude56DefaultRejectsDisabledBeforeForwarding(t *testing.T) {
+	for _, path := range []string{"/v1/messages", "/v1/messages/count_tokens"} {
+		for _, passthrough := range []bool{true, false} {
+			body := `{"model":"alias","max_tokens":1024,"thinking":{"type":"disabled"},"messages":[{"role":"user","content":"hello"}]}`
+			parsed, err := ParseGatewayRequest(NewRequestBodyRef([]byte(body)), PlatformAnthropic)
+			require.NoError(t, err)
+			account := newAnthropicAPIKeyAccountForTest()
+			account.Credentials["model_mapping"] = map[string]any{"alias": "claude-opus-5-6"}
+			account.Extra["anthropic_passthrough"] = passthrough
+			upstream := &anthropicHTTPUpstreamRecorder{}
+			svc := &GatewayService{cfg: &config.Config{}, settingService: NewSettingService(&gatewayTTLSettingRepo{}, nil), httpUpstream: upstream}
+			rec := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(rec)
+			c.Request = httptest.NewRequest(http.MethodPost, path, strings.NewReader(body))
+			if path == "/v1/messages" {
+				_, err = svc.Forward(t.Context(), c, account, parsed)
+			} else {
+				err = svc.ForwardCountTokens(t.Context(), c, account, parsed)
+			}
+			require.ErrorContains(t, err, "requires adaptive thinking")
+			require.Equal(t, http.StatusBadRequest, rec.Code)
+			require.Contains(t, rec.Body.String(), "thinking.type=adaptive")
+			require.Nil(t, upstream.lastReq)
 		}
 	}
 }

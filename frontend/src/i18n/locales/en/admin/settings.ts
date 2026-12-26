@@ -1160,6 +1160,18 @@ export default {
         saved: 'Rectifier settings saved',
         saveFailed: 'Failed to save rectifier settings'
       },
+      claude56Thinking: {
+        title: 'Claude 5.6 compatibility',
+        description: 'Applies to Opus 5.6 and Sonnet 5.6 messages and token counts forwarded with an Anthropic API key. Both options are off by default and independent of the request rectifier.',
+        convertDisabled: 'Accept legacy requests to disable thinking',
+        convertDisabledHint: 'Changes disabled to adaptive and hides the summary. The model still reasons and may incur thinking charges. When off, these requests return HTTP 400.',
+        repairDisplay: 'Correct invalid thinking display values',
+        repairDisplayHint: 'Replaces an invalid adaptive display with omitted. Leaves summarized, omitted, updates and unspecified display values unchanged.',
+        loadFailed: 'Could not load Claude 5.6 settings',
+        retry: 'Retry',
+        saved: 'Claude 5.6 settings saved',
+        saveFailed: 'Could not save Claude 5.6 settings'
+      },
       betaPolicy: {
         title: 'Beta Policy',
         description: 'How to handle Beta features when configuring the forwarding of Anthropic API requests. Applicable only to the /v1/messages endpoint.',

@@ -22,6 +22,8 @@ const {
   updatePanelRateLimitSettings,
   getStreamTimeoutSettings,
   getRectifierSettings,
+  getClaude56ThinkingSettings,
+  updateClaude56ThinkingSettings,
   getBetaPolicySettings,
   getUpstreamBillingProbeSettings,
   updateUpstreamBillingProbeSettings,
@@ -56,6 +58,8 @@ const {
   updatePanelRateLimitSettings: vi.fn().mockImplementation(async (payload) => payload),
   getStreamTimeoutSettings: vi.fn(),
   getRectifierSettings: vi.fn(),
+  getClaude56ThinkingSettings: vi.fn(),
+  updateClaude56ThinkingSettings: vi.fn(),
   getBetaPolicySettings: vi.fn(),
   getUpstreamBillingProbeSettings: vi.fn().mockResolvedValue({
     enabled: true,
@@ -97,6 +101,8 @@ vi.mock("@/api", () => ({
       updatePanelRateLimitSettings,
       getStreamTimeoutSettings,
       getRectifierSettings,
+      getClaude56ThinkingSettings,
+      updateClaude56ThinkingSettings,
       getBetaPolicySettings,
       getRegistrationEmailBlacklist: vi.fn().mockResolvedValue({ emails: [], max: 20000 }),
     },
@@ -646,6 +652,11 @@ describe("admin SettingsView payment visible method controls", () => {
     updateRateLimit429CooldownSettings.mockReset();
     getStreamTimeoutSettings.mockReset();
     getRectifierSettings.mockReset();
+    getClaude56ThinkingSettings.mockReset().mockResolvedValue({
+      convert_disabled: false,
+      repair_display: false,
+    });
+    updateClaude56ThinkingSettings.mockReset().mockImplementation(async (settings) => settings);
     getBetaPolicySettings.mockReset();
     getUpstreamBillingProbeSettings.mockReset();
     updateUpstreamBillingProbeSettings.mockReset();
@@ -1565,6 +1576,43 @@ describe("admin SettingsView payment visible method controls", () => {
     expect(summary.text()).toContain("过滤");
     expect(summary.text()).not.toContain("其他模型");
     expect(summary.text()).not.toContain("透传");
+  });
+
+  it("saves the two Claude 5.6 switches independently and allows disabling both", async () => {
+    const wrapper = mountView();
+    await flushPromises();
+    await openGatewayTab(wrapper);
+    const card = wrapper.get('[data-testid="claude56-thinking"]');
+    expect(card.isVisible()).toBe(true);
+    const convert = card.get('[data-testid="convert_disabled"]');
+    const repair = card.get('[data-testid="repair_display"]');
+    expect((convert.element as HTMLInputElement).checked).toBe(false);
+    expect((repair.element as HTMLInputElement).checked).toBe(false);
+    for (const [disabled, display] of [[true, false], [false, true], [false, false]]) {
+      await convert.setValue(disabled);
+      await repair.setValue(display);
+      await card.get("button.btn-primary").trigger("click");
+      await flushPromises();
+      expect(updateClaude56ThinkingSettings).toHaveBeenLastCalledWith({
+        convert_disabled: disabled,
+        repair_display: display,
+      });
+    }
+    expect(updateClaude56ThinkingSettings).toHaveBeenCalledTimes(3);
+  });
+
+  it("blocks saving when the Claude 5.6 settings failed to load and supports retry", async () => {
+    getClaude56ThinkingSettings.mockRejectedValueOnce(new Error("offline"));
+    const wrapper = mountView();
+    await flushPromises();
+    await openGatewayTab(wrapper);
+    const card = wrapper.get('[data-testid="claude56-thinking"]');
+    expect(card.find("button.btn-primary").exists()).toBe(false);
+    expect(card.find('[role="alert"]').exists()).toBe(true);
+    await card.get("button").trigger("click");
+    await flushPromises();
+    expect(card.find("button.btn-primary").exists()).toBe(true);
+    expect(updateClaude56ThinkingSettings).not.toHaveBeenCalled();
   });
 
   it("loads and saves upstream billing probe settings from the gateway tab", async () => {

@@ -619,6 +619,9 @@ const (
 	// SettingKeyRectifierSettings stores JSON config for rectifier settings (thinking signature + budget).
 	SettingKeyRectifierSettings = "rectifier_settings"
 
+	// Independent of the signature and budget rectifiers. Missing means no rewrites.
+	SettingKeyClaude56Thinking = "claude56_thinking_settings"
+
 	// =========================
 	// Beta Policy Settings
 	// =========================

@@ -127,6 +127,7 @@ func standardOpenAIModelsBody(body []byte, fromManifest bool) ([]byte, error) {
 			continue
 		}
 		seen[id] = struct{}{}
+		levels := upstreamThinkingLevels(id, entry)
 		if fromManifest {
 			// Codex manifest entries carry dozens of client-only fields (instructions,
 			// model_messages, reasoning levels) that must not reach the public catalog,
@@ -149,6 +150,9 @@ func standardOpenAIModelsBody(body []byte, fromManifest bool) ([]byte, error) {
 			if hasMaxContextWindow {
 				entry["max_context_window"], _ = json.Marshal(maxContextWindow)
 			}
+		}
+		if levels != nil {
+			entry["thinking_levels"], _ = json.Marshal(levels)
 		}
 		entry["id"], _ = json.Marshal(id)
 		entry["object"] = json.RawMessage(`"model"`)
@@ -179,7 +183,7 @@ func projectAccountModelsBody(body []byte, account *Account, group *Group, codex
 	if err != nil {
 		return nil, err
 	}
-	filtered, _, err := filterRetiredOpenAIPublicModelsBody(projected, []Account{*account}, codex)
+	filtered, _, err := filterPublicOpenAIModelsBody(projected, []Account{*account}, group, codex)
 	return filtered, err
 }
 

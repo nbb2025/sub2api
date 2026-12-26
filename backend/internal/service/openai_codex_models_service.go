@@ -219,12 +219,12 @@ func (s *OpenAIGatewayService) MergeGroupConfiguredCodexModels(
 		}
 		changed = true
 	}
-	filtered, retired, err := filterRetiredOpenAIPublicModelsBody(body, accounts, true)
+	filtered, adjusted, err := filterPublicOpenAIModelsBody(body, accounts, group, true)
 	if err != nil {
 		return fmt.Errorf("filter retired Codex models: %w", err)
 	}
 	body = filtered
-	if changed || retired {
+	if changed || adjusted {
 		manifest.Body = body
 		manifest.ETag = codexModelsManifestBodyETag(body)
 	}
@@ -530,7 +530,9 @@ func newConfiguredCodexModelDescriptor(modelID string) configuredCodexModelDescr
 		descriptor.ServiceTiers = configuredCodexServiceTiersForModel(modelID)
 		if isOpenAICodexReasoningGPTModel(modelID) {
 			defaultReasoningLevel := "medium"
-			if getNormalizedCodexModel(modelID) == "gpt-5.6-sol" || openai.IsGPT61SolModelSpelling(modelID) {
+			if isGPT55ProCatalogModel(modelID) {
+				defaultReasoningLevel = "high"
+			} else if getNormalizedCodexModel(modelID) == "gpt-5.6-sol" || openai.IsGPT61SolModelSpelling(modelID) {
 				defaultReasoningLevel = "low"
 			}
 			descriptor.DefaultReasoningLevel = &defaultReasoningLevel
@@ -689,6 +691,13 @@ func claudeCodexDefaultReasoningLevel(levels []configuredCodexReasoningLevel) st
 }
 
 func configuredCodexGPTReasoningLevels(modelID string) []configuredCodexReasoningLevel {
+	if isGPT55ProCatalogModel(modelID) {
+		levels := make([]configuredCodexReasoningLevel, 0, 3)
+		for _, effort := range CatalogThinkingLevels(modelID, nil) {
+			levels = append(levels, configuredCodexReasoningLevel{Effort: effort, Description: configuredCodexReasoningLevelDescription(effort)})
+		}
+		return levels
+	}
 	levels := []configuredCodexReasoningLevel{
 		{Effort: "low", Description: "Fast responses with lighter reasoning"},
 		{Effort: "medium", Description: "Balanced reasoning for most coding tasks"},
@@ -909,7 +918,7 @@ func claudeCodexDisplayName(modelID string) string {
 // routed through a custom provider. The response is also suitable for saving
 // as model_catalog_json in clients that do not refresh custom-provider catalogs.
 func BuildCodexModelsManifest(modelIDs []string) ([]byte, error) {
-	return buildCodexModelsManifest(modelIDs, nil, nil, nil, nil)
+	return buildCodexModelsManifest(modelIDs, nil, nil, nil, nil, nil)
 }
 
 // BuildCodexModelsManifestForGroup derives input capabilities from the
@@ -925,19 +934,19 @@ func (s *GatewayService) BuildCodexModelsManifestForGroup(
 	modelIDs []string,
 ) ([]byte, error) {
 	if s == nil || s.accountRepo == nil || group == nil {
-		return BuildCodexModelsManifest(modelIDs)
+		return buildCodexModelsManifest(modelIDs, nil, nil, nil, nil, group)
 	}
 	effectivePlatform := strings.TrimSpace(platformOverride)
 	if effectivePlatform == "" {
 		effectivePlatform = group.Platform
 	}
 	if effectivePlatform != PlatformComposite && !isConcreteRequestPlatform(effectivePlatform) {
-		return BuildCodexModelsManifest(modelIDs)
+		return buildCodexModelsManifest(modelIDs, nil, nil, nil, nil, group)
 	}
 
 	_, catalog, err := loadCodexGroupCatalogAccounts(ctx, s.accountRepo, group.ID)
 	if err != nil {
-		return BuildCodexModelsManifest(modelIDs)
+		return buildCodexModelsManifest(modelIDs, nil, nil, nil, nil, group)
 	}
 	var compositeRoutes []CompositeModelRoute
 	compositeRoutesAvailable := true
@@ -1019,7 +1028,7 @@ func buildCodexModelsManifestForAccounts(
 			modelMetadata[modelID] = metadata
 		}
 	}
-	return buildCodexModelsManifest(modelIDs, imageInputModels, searchToolModels, metadataModels, modelMetadata)
+	return buildCodexModelsManifest(modelIDs, imageInputModels, searchToolModels, metadataModels, modelMetadata, group)
 }
 
 func buildCodexModelsManifest(
@@ -1028,6 +1037,7 @@ func buildCodexModelsManifest(
 	searchToolModels map[string]bool,
 	metadataModels map[string]string,
 	modelMetadata map[string]codexModelMetadataOverride,
+	group *Group,
 ) ([]byte, error) {
 	seen := make(map[string]struct{}, len(modelIDs))
 	models := make([]json.RawMessage, 0, len(modelIDs))
@@ -1053,6 +1063,7 @@ func buildCodexModelsManifest(
 		if metadata, ok := modelMetadata[modelID]; ok {
 			applyUpstreamModelMetadataToCodexDescriptor(&descriptor, metadata)
 		}
+		limitConfiguredThinkingLevels(&descriptor, metadataModelID, group)
 		if imageInputModels[modelID] {
 			// Apply the capability-derived modality after upstream metadata so
 			// a stale official Astra snapshot cannot downgrade the catalog.
@@ -2437,10 +2448,21 @@ func convertOpenAIModelListToCodexManifestForAccount(body []byte, account *Accou
 			synced, _ := account.GetUpstreamModelMetadata(capabilityModel)
 			modalities = synced.InputModalities
 		}
-		modelMetadata[id] = codexModelMetadataOverride{
+		metadata := codexModelMetadataOverride{
 			UpstreamModelMetadata: UpstreamModelMetadata{CodexToolCapabilities: capabilities},
 			audioInput:            accountCodexModelSupportsAudioInput(account, capabilityModel, normalizeCodexInputModalities(modalities)),
 		}
+		if levels := upstreamThinkingLevels(capabilityModel, entry); levels != nil {
+			// An API-key provider may expose only /v1/models. Honor a narrower
+			// list when synthesizing Codex descriptors from that response.
+			reasoning := true
+			metadata.Reasoning = &reasoning
+			metadata.SupportedReasoningLevels = levels
+			var current string
+			_ = json.Unmarshal(entry["default_reasoning_level"], &current)
+			metadata.DefaultReasoningLevel = catalogDefaultEffort(capabilityModel, levels, current)
+		}
+		modelMetadata[id] = metadata
 	}
 	if len(modelIDs) == 0 {
 		return body
@@ -2457,7 +2479,7 @@ func convertOpenAIModelListToCodexManifestForAccount(body []byte, account *Accou
 			searchToolModels[modelID] = true
 		}
 	}
-	converted, err := buildCodexModelsManifest(modelIDs, imageInputModels, searchToolModels, metadataModels, modelMetadata)
+	converted, err := buildCodexModelsManifest(modelIDs, imageInputModels, searchToolModels, metadataModels, modelMetadata, nil)
 	if err != nil {
 		return body
 	}
