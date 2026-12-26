@@ -446,6 +446,9 @@ func buildChatMessagesFromItems(messages []ChatMessage, rawItems []json.RawMessa
 			return nil, nil, fmt.Errorf("parse responses input item: %w", err)
 		}
 
+		if ambiguousResponsesChatAttachment(raw) {
+			return nil, nil, fmt.Errorf("%w: expected unambiguous user content for input_file or input_audio", ErrResponsesChatAttachment)
+		}
 		role := chatCompletionsBridgeRole(rawString(item["role"]))
 		itemType := rawString(item["type"])
 		switch itemType {
@@ -601,8 +604,8 @@ func buildChatMessagesFromItems(messages []ChatMessage, rawItems []json.RawMessa
 			pendingReasoning = ""
 			lastTurnReasoning = ""
 			continue
-		case "input_image":
-			content, err := chatContentFromSingleResponsesPart(itemType, item)
+		case "input_image", "input_file", "input_audio":
+			content, err := chatContentFromSingleResponsesPart(item, role)
 			if err != nil {
 				return nil, nil, err
 			}
@@ -1054,7 +1057,7 @@ func responsesContentToChatContent(raw json.RawMessage, role string) (json.RawMe
 
 	var obj map[string]json.RawMessage
 	if err := json.Unmarshal(raw, &obj); err == nil {
-		return chatContentFromSingleResponsesPart(rawString(obj["type"]), obj)
+		return chatContentFromSingleResponsesPart(obj, role)
 	}
 
 	return raw, nil
@@ -1064,10 +1067,12 @@ func responsesContentPartsToChatContent(rawParts []json.RawMessage, role string)
 	var textParts []string
 	var chatParts []ChatContentPart
 	hasNonText := false
+	hasAttachment, invalidSibling := false, false
 
 	for _, rawPart := range rawParts {
 		var part map[string]json.RawMessage
 		if err := json.Unmarshal(rawPart, &part); err != nil {
+			invalidSibling = true
 			continue
 		}
 		partType := rawString(part["type"])
@@ -1075,6 +1080,9 @@ func responsesContentPartsToChatContent(rawParts []json.RawMessage, role string)
 		case "input_text", "output_text", "text", "":
 			text := rawString(part["text"])
 			if text == "" {
+				if !bytes.Equal(bytesTrimSpace(part["text"]), []byte(`""`)) {
+					invalidSibling = true
+				}
 				continue
 			}
 			textParts = append(textParts, text)
@@ -1085,16 +1093,33 @@ func responsesContentPartsToChatContent(rawParts []json.RawMessage, role string)
 				imageURL = rawNestedString(part["image_url"], "url")
 			}
 			if imageURL == "" {
+				invalidSibling = true
 				continue
+			}
+			if isEmptyBase64DataURI(imageURL) {
+				invalidSibling = true
 			}
 			hasNonText = true
 			chatParts = append(chatParts, ChatContentPart{
 				Type:     "image_url",
 				ImageURL: &ChatImageURL{URL: imageURL},
 			})
+		case "input_file", "input_audio":
+			attachment, err := responsesChatAttachment(part, role)
+			if err != nil {
+				return nil, err
+			}
+			hasNonText, hasAttachment = true, true
+			chatParts = append(chatParts, attachment)
+		default:
+			invalidSibling = true
 		}
 	}
 
+	// Retain the existing handling of historical items without attachments.
+	if hasAttachment && invalidSibling {
+		return nil, fmt.Errorf("%w: malformed or unsupported content alongside input_file or input_audio", ErrResponsesChatAttachment)
+	}
 	if !hasNonText {
 		joined, _ := json.Marshal(strings.Join(textParts, "\n\n"))
 		return joined, nil
@@ -1110,8 +1135,14 @@ func responsesContentPartsToChatContent(rawParts []json.RawMessage, role string)
 	return json.Marshal(chatParts)
 }
 
-func chatContentFromSingleResponsesPart(partType string, part map[string]json.RawMessage) (json.RawMessage, error) {
-	switch partType {
+func chatContentFromSingleResponsesPart(part map[string]json.RawMessage, role string) (json.RawMessage, error) {
+	switch rawString(part["type"]) {
+	case "input_file", "input_audio":
+		attachment, err := responsesChatAttachment(part, role)
+		if err != nil {
+			return nil, err
+		}
+		return json.Marshal([]ChatContentPart{attachment})
 	case "input_image", "image_url":
 		imageURL := rawString(part["image_url"])
 		if imageURL == "" {

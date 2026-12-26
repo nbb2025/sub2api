@@ -640,6 +640,19 @@ func TestGracefulSupervisor_FailedUpgradeAndCorruptedBinaryKeepBlueWorkerAlive(t
 	}, 5*time.Second, 25*time.Millisecond)
 	waitSupervisorWorkerReady(t, supLogs, v1.PID)
 
+	// Each probe starts a new helper and rereads cfgPath. The old worker
+	// can still serve /version before that probe finishes. Keep the timed
+	// availability checks, then require the specific decision before changing
+	// the fixture, otherwise -graceful-check and -version can see different modes.
+	waitDecision := func(message string) {
+		t.Helper()
+		require.Eventually(t, func() bool {
+			supLogs.mu.Lock()
+			defer supLogs.mu.Unlock()
+			return bytes.Contains(supLogs.buf.Bytes(), []byte(message))
+		}, 5*time.Second, 15*time.Millisecond, "supervisor never reported %q", message)
+	}
+
 	// Case A: corrupted / wrong-arch binary on disk -> preflight rejects, v1 stays alive.
 	require.NoError(t, os.WriteFile(binPath+".bad", []byte(strings.Repeat("not-an-executable-", 20)), 0o755))
 	require.NoError(t, os.Rename(binPath+".bad", binPath))
@@ -650,6 +663,7 @@ func TestGracefulSupervisor_FailedUpgradeAndCorruptedBinaryKeepBlueWorkerAlive(t
 	require.NoError(t, err)
 	require.Equal(t, v1.PID, stillV1.PID)
 	require.Equal(t, "1.0.0", stillV1.Version)
+	waitDecision("preflight check failed for ")
 
 	// Case B: valid ELF binary that exits 0 on -version without Sub2API banner -> preflight rejects.
 	copyTestBinary(t, binPath)
@@ -660,6 +674,7 @@ func TestGracefulSupervisor_FailedUpgradeAndCorruptedBinaryKeepBlueWorkerAlive(t
 	stillV1AfterOtherBin, err := fetchVersion(addr)
 	require.NoError(t, err)
 	require.Equal(t, v1.PID, stillV1AfterOtherBin.PID, "non-Sub2API binary accepting -version must not trigger legacy exec")
+	waitDecision("unexpected -version output: other-tool 9.9.9")
 
 	// Case C: valid binary on disk, but crashes during startup before READY (e.g. bad config edit).
 	writeHelperConfig(t, cfgPath, helperModeConfig{Version: "2.0.0-broken", Address: addr, CrashBeforeReady: true, ExitCode: 17})
@@ -669,6 +684,10 @@ func TestGracefulSupervisor_FailedUpgradeAndCorruptedBinaryKeepBlueWorkerAlive(t
 	stillV1AfterCrash, err := fetchVersion(addr)
 	require.NoError(t, err)
 	require.Equal(t, v1.PID, stillV1AfterCrash.PID, "active v1 worker must continue serving when green worker crashes before READY")
+	waitDecision("exited before READY (exit status 17)")
+	afterDecision, err := fetchVersion(addr)
+	require.NoError(t, err)
+	require.Equal(t, v1.PID, afterDecision.PID)
 }
 
 func TestGracefulSupervisor_LegacyBinaryRollbackExecHandoff(t *testing.T) {

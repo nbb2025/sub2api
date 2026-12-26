@@ -4,8 +4,10 @@ import (
 	"encoding/json"
 	"fmt"
 	"slices"
+	"strings"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/apicompat"
+	"github.com/tidwall/gjson"
 )
 
 // resolveUpstreamProtocol 决定 OpenAI 网关本次请求发往上游的协议
@@ -124,10 +126,7 @@ func (s *OpenAIGatewayService) convertResponsesShapedChatBody(body []byte) ([]by
 	if err := json.Unmarshal(body, &responsesReq); err != nil {
 		return nil, fmt.Errorf("parse responses-shaped chat completions request: %w", err)
 	}
-	chatReq, err := apicompat.ResponsesToChatCompletionsRequestWithOptions(
-		&responsesReq,
-		&apicompat.ResponsesToChatOptions{ReasoningContentByID: s.reasoningContentByID},
-	)
+	chatReq, err := s.responsesToRawChat(body, &responsesReq)
 	if err != nil {
 		return nil, fmt.Errorf("convert responses-shaped chat completions request: %w", err)
 	}
@@ -136,4 +135,25 @@ func (s *OpenAIGatewayService) convertResponsesShapedChatBody(body []byte) ([]by
 		return nil, fmt.Errorf("marshal converted chat completions request: %w", err)
 	}
 	return chatBody, nil
+}
+
+// responsesToRawChat guards both entrypoints. The typed request keeps only the
+// last input. Never accept a second input that hides an attachment or its text.
+func (s *OpenAIGatewayService) responsesToRawChat(body []byte, req *apicompat.ResponsesRequest) (*apicompat.ChatCompletionsRequest, error) {
+	var inputs int
+	var hasAttachment bool
+	parseRawJSONView(body).ForEach(func(key, value gjson.Result) bool {
+		if strings.EqualFold(key.Str, "input") {
+			inputs++
+			hasAttachment = hasAttachment || strings.Contains(value.Raw, "input_file") || strings.Contains(value.Raw, "input_audio") || strings.Contains(value.Raw, `\u`)
+		}
+		return true
+	})
+	if inputs > 1 && hasAttachment {
+		return nil, fmt.Errorf("%w: duplicate input", apicompat.ErrResponsesChatAttachment)
+	}
+	return apicompat.ResponsesToChatCompletionsRequestWithOptions(
+		req,
+		&apicompat.ResponsesToChatOptions{ReasoningContentByID: s.reasoningContentByID},
+	)
 }

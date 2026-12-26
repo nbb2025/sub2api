@@ -178,6 +178,9 @@ func (s *OpenAIGatewayService) forwardAsChatCompletions(
 		if convertResponsesShape {
 			chatBody, err := s.convertResponsesShapedChatBody(body)
 			if err != nil {
+				if errors.Is(err, apicompat.ErrResponsesChatAttachment) {
+					writeChatCompletionsError(c, http.StatusBadRequest, "invalid_request_error", err.Error())
+				}
 				return nil, err
 			}
 			return s.forwardAsRawChatCompletions(ctx, c, account, chatBody, defaultMappedModel)
