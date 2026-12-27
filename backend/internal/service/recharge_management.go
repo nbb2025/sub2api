@@ -47,69 +47,88 @@ type RechargeAdminPage struct {
 	Total int               `json:"total"`
 }
 
-func (s *PaymentService) AdminTeams(ctx context.Context, id int64, filter, search string, page int) (RechargeAdminPage, error) {
+// A zero campaign ID is reserved for the separate all-campaigns admin route.
+func (s *PaymentService) AdminTeams(ctx context.Context, id int64, filter, search, visibility string, page int) (RechargeAdminPage, error) {
 	out := RechargeAdminPage{Items: []json.RawMessage{}}
 	search = strings.TrimSpace(search)
-	if id <= 0 || page < 1 || page > 100000 || len(search) > 256 {
+	if id < 0 || page < 1 || page > 100000 || len(search) > 256 {
 		return out, campaignConflict("无效的查询条件")
 	}
+	switch filter {
+	case "", "open", "opening", "settling", "ended", "won", "expired", "unstarted":
+	default:
+		return out, campaignConflict("无效的拼团状态")
+	}
+	switch visibility {
+	case "", "private", "public", "hidden":
+	default:
+		return out, campaignConflict("无效的展示状态")
+	}
+	// Explicit PAY- and # prefixes should not also match an unrelated user
+	// or payment with the same numeric ID.
+	mode := ""
 	for _, prefix := range []string{"PAY-", "#"} {
 		if suffix, ok := strings.CutPrefix(strings.ToUpper(search), prefix); ok && len(suffix) > 0 && strings.Trim(suffix, "0123456789") == "" {
-			search = suffix
+			search, mode = suffix, prefix
 			break
 		}
 	}
-	const started = `(t.opened_at IS NOT NULL OR EXISTS (SELECT FROM recharge_entries h WHERE h.team_code=t.code AND h.user_id=t.host_user_id AND h.state='counted'))`
-	const ended = `(t.state='expired' OR (t.state<>'won' AND t.expires_at<=now()))`
-	states := map[string]string{"": "true", "open": "t.state='open' AND t.expires_at>now()", "opening": "t.state='opening' AND t.expires_at>now()",
-		"ended": "(t.state='won' OR " + ended + " AND " + started + ")", "won": "t.state='won'",
-		"expired": ended + " AND " + started, "unstarted": ended + " AND NOT " + started}
-	cond, ok := states[filter]
-	if !ok {
-		return out, campaignConflict("无效的拼团状态")
-	}
 	var items []byte
-	err := campaignRow(ctx, s.entClient, `WITH matches AS (
- SELECT t.* FROM recharge_teams t WHERE t.campaign_id=$1 AND (`+cond+`)
- AND ($2='' OR left(t.display_id::text,length($2))=lower($2)
- OR EXISTS (SELECT FROM recharge_team_links l WHERE l.team_code=t.code AND l.short_url=$2)
- OR EXISTS (SELECT FROM recharge_entries e JOIN users u ON u.id=e.user_id
- WHERE e.team_code=t.code AND (e.order_id::text=$2 OR e.user_id::text=$2 OR lower(u.email)=lower($2))))
- ), page AS (SELECT * FROM matches ORDER BY created_at DESC,display_id LIMIT 15 OFFSET $3)
+	err := campaignRow(ctx, s.entClient, `WITH scoped AS (
+ SELECT t.*,CASE
+ WHEN t.state='won' THEN 'won'
+ WHEN `+rechargeSettlingTeam+` THEN 'settling'
+ WHEN t.state IN ('open','opening') AND t.expires_at>now() THEN t.state
+ WHEN t.opened_at IS NOT NULL OR EXISTS (SELECT FROM recharge_entries h WHERE h.team_code=t.code AND h.user_id=t.host_user_id AND h.state='counted') THEN 'expired'
+ ELSE 'unstarted' END AS phase
+ FROM recharge_teams t JOIN recharge_campaigns c ON c.id=t.campaign_id
+ WHERE ($1::bigint=0 OR t.campaign_id=$1) AND ($5='' OR t.listing=$5)
+ AND ($2='' OR ($6='' AND (left(t.display_id::text,length($2))=lower($2)
+ OR EXISTS (SELECT FROM recharge_team_links l WHERE l.team_code=t.code AND l.short_url=$2)))
+ OR EXISTS (SELECT FROM recharge_entries e JOIN users u ON u.id=e.user_id JOIN payment_orders o ON o.id=e.order_id
+ WHERE e.team_code=t.code AND (($6<>'#' AND e.order_id::text=$2) OR ($6<>'PAY-' AND e.user_id::text=$2)
+ OR ($6='' AND (lower(u.email)=lower($2) OR o.out_trade_no=$2 OR o.recharge_code=$2)))))
+ ), matches AS (SELECT * FROM scoped WHERE $4='' OR phase=$4 OR ($4='ended' AND phase IN ('won','expired'))),
+ page AS (SELECT * FROM matches ORDER BY created_at DESC,display_id LIMIT 15 OFFSET $3)
  SELECT (SELECT count(*) FROM matches),coalesce(jsonb_agg(jsonb_build_object(
- 'id',t.display_id,'host_id',t.host_user_id,'host_email',u.email,'price',t.price,'revision',t.revision,
- 'state',CASE WHEN `+ended+` AND NOT `+started+` THEN 'unstarted' WHEN `+ended+` THEN 'expired' ELSE t.state END,
+ 'campaign',jsonb_build_object('id',c.id,'enabled',c.enabled,'plaza_enabled',c.plaza_enabled,
+   'rules',jsonb_build_object('title',c.rules->>'title','size',(c.rules->>'size')::int,'currency',c.rules->>'currency','end',c.rules->>'end')),
+ 'server_now',now(),'id',t.display_id,'host_id',t.host_user_id,'host_email',u.email,'price',t.price,'revision',t.revision,
+ 'state',t.phase,
  'created_at',t.created_at,'opened_at',coalesce(t.opened_at,m.host_paid),'expires',t.expires_at,
  'sprint_until',t.sprint_until,'sprint_won',t.sprint_won,'won_at',t.won_at,'bonus_rate',t.bonus_rate,
  'listing',t.listing,'note',t.admin_note,'paid',m.paid,'reserved',m.held,'members',m.members,
  'credited',b.credited,'pending',b.pending,'events',v.events,'released',x.orders)
  ORDER BY t.created_at DESC,t.display_id),'[]'::jsonb)
- FROM page t JOIN users u ON u.id=t.host_user_id
+ FROM page t JOIN recharge_campaigns c ON c.id=t.campaign_id JOIN users u ON u.id=t.host_user_id
  CROSS JOIN LATERAL (SELECT count(*) FILTER(WHERE e.state='counted' AND (e.funded OR t.state='won')) paid,
  count(*) FILTER(WHERE e.state='reserved' OR (e.state='counted' AND NOT e.funded AND t.state<>'won')) held,
  min(e.paid_at) FILTER(WHERE e.user_id=t.host_user_id) host_paid,
- jsonb_agg(jsonb_build_object('order_id',e.order_id,'user_id',e.user_id,'email',mu.email,'paid_at',e.paid_at,
- 'state',e.state,'status',o.status,'credited',g.credited,'pending',g.pending,'makeup',g.makeup) ORDER BY e.order_id) members
+ jsonb_agg(jsonb_build_object('order_id',e.order_id,'user_id',e.user_id,'email',mu.email,'paid_at',e.paid_at,'out_trade_no',o.out_trade_no,
+ 'state',e.state,'status',o.status,'credited',g.credited,'pending',g.pending) ORDER BY e.order_id) members
  FROM `+rechargeSeats+` e JOIN users mu ON mu.id=e.user_id JOIN payment_orders o ON o.id=e.order_id
  CROSS JOIN LATERAL (SELECT coalesce(sum(cents) FILTER(WHERE credited_at IS NOT NULL),0) credited,
- coalesce(sum(cents) FILTER(WHERE credited_at IS NULL AND o.status<>'REFUNDED'),0) pending,
- (SELECT round(sum(d.value)*100) FROM payment_audit_logs a JOIN redeem_codes d ON d.id::text=CASE WHEN a.action='TEAM_SPRINT_MAKEUP' THEN a.detail::jsonb->>'adjustment_id' END
- WHERE a.action='TEAM_SPRINT_MAKEUP' AND a.order_id=e.order_id::text AND d.used_by=e.user_id AND d.type='admin_balance' AND d.status='used') makeup
+ coalesce(sum(cents) FILTER(WHERE credited_at IS NULL AND o.status<>'REFUNDED'),0) pending
  FROM recharge_rewards WHERE order_id=e.order_id AND slot<=0) g
  WHERE e.team_code=t.code AND e.state<>'released') m
  CROSS JOIN LATERAL (SELECT jsonb_agg(z) orders FROM (
- SELECT e.order_id,e.user_id,o.status,o.paid_at FROM recharge_entries e JOIN payment_orders o ON o.id=e.order_id
- WHERE e.team_code=t.code AND e.state='released'
- ORDER BY (e.order_id::text=$2 OR e.user_id::text=$2) DESC,e.order_id DESC LIMIT 20) z) x
+ SELECT e.order_id,e.user_id,o.status,o.paid_at,o.out_trade_no FROM recharge_entries e JOIN payment_orders o ON o.id=e.order_id
+ WHERE e.team_code=t.code AND (e.state='released' OR
+ (o.status='REFUNDED' AND o.refund_at IS NOT NULL AND o.refund_amount>=o.amount AND o.amount>0
+ AND NOT EXISTS (SELECT FROM recharge_rewards r WHERE r.order_id=e.order_id AND r.slot=0)))
+ ORDER BY (($6<>'#' AND e.order_id::text=$2) OR ($6<>'PAY-' AND e.user_id::text=$2) OR ($6='' AND $2<>'' AND (o.out_trade_no=$2 OR o.recharge_code=$2))) DESC,e.order_id DESC LIMIT 20) z) x
  CROSS JOIN LATERAL (SELECT coalesce(sum(r.cents) FILTER(WHERE r.credited_at IS NOT NULL),0) credited,
  coalesce(sum(r.cents) FILTER(WHERE r.credited_at IS NULL AND NOT o.refunded),0) pending
  FROM recharge_entries e JOIN recharge_rewards r USING(order_id) JOIN `+rechargeOrders+` o ON o.id=e.order_id
  WHERE e.team_code=t.code AND r.slot<=0) b
  CROSS JOIN LATERAL (SELECT jsonb_agg(z) events FROM (
- SELECT actor_id,actor_role,action,created_at,changes FROM recharge_team_events WHERE campaign_id=$1 AND team_id=t.display_id ORDER BY id DESC LIMIT 10) z) v`,
-		[]any{id, search, (page - 1) * 15}, &out.Total, &items)
+ SELECT actor_id,actor_role,action,created_at,changes FROM recharge_team_events WHERE campaign_id=t.campaign_id AND team_id=t.display_id ORDER BY id DESC LIMIT 10) z) v`,
+		[]any{id, search, (page - 1) * 15, filter, visibility, mode}, &out.Total, &items)
 	if err == nil {
 		err = json.Unmarshal(items, &out.Items)
+	}
+	if err == nil {
+		err = attachTeamCredits(ctx, s.entClient, out.Items, 0, nil)
 	}
 	return out, err
 }
@@ -249,6 +268,7 @@ func (s *PaymentService) EditRechargeTeam(ctx context.Context, cid, actor int64,
 			note = v
 		}
 	}
+	originalDeadline := until
 	if p.Expires != nil {
 		if !p.Expires.After(until) || p.Expires.After(r.End) {
 			return campaignConflict("仅可延长成团时间，不能超过活动截止时间")
@@ -264,14 +284,23 @@ func (s *PaymentService) EditRechargeTeam(ctx context.Context, cid, actor int64,
 		sprint.Time = *p.SprintUntil
 	}
 	if p.Close || p.SprintUntil != nil || p.Expires != nil {
-		var paid, held int
-		err = campaignRow(ctx, c, `SELECT count(*) FILTER(WHERE e.state='counted' AND e.eligible),count(*) FILTER(WHERE e.state='reserved' OR NOT e.eligible)
-    FROM `+rechargeSeats+` e JOIN recharge_teams t ON t.code=e.team_code WHERE t.display_id=$1 AND e.state<>'released'`, []any{team}, &paid, &held)
+		// Serialize with payment confirmation and refund changes just as settlement does.
+		if _, err = c.ExecContext(ctx, `SELECT o.id FROM payment_orders o JOIN recharge_entries e ON e.order_id=o.id
+ JOIN recharge_teams t ON t.code=e.team_code WHERE t.display_id=$1 AND e.state<>'released' ORDER BY o.id FOR SHARE OF o`, team); err != nil {
+			return err
+		}
+		var paid, held, timely int
+		err = campaignRow(ctx, c, `SELECT count(*) FILTER(WHERE e.state='counted' AND e.eligible),count(*) FILTER(WHERE e.state='reserved' OR NOT e.eligible),
+    count(*) FILTER(WHERE `+rechargeTimelySeat+`),clock_timestamp()
+    FROM `+rechargeSeats+` e JOIN recharge_teams t ON t.code=e.team_code WHERE t.display_id=$1 AND e.state<>'released'`, []any{team}, &paid, &held, &timely, &now)
 		if err != nil {
 			return err
 		}
-		if paid >= r.Size {
+		if timely >= r.Size {
 			return campaignConflict("该团已满，请等待结算")
+		}
+		if !originalDeadline.After(now) || p.SprintUntil != nil && !p.SprintUntil.After(now) {
+			return campaignConflict("该团或所选翻倍时间已截止，请刷新")
 		}
 		if p.Close {
 			if held != 0 || paid != *p.Paid {

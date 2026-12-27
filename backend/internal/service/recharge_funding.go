@@ -34,6 +34,18 @@ const rechargeSeats = `(SELECT e.*,o.paid_at,o.funded,o.eligible FROM recharge_e
 // Keep provisional seats reserved. A final payment decision may arrive
 // after the original group deadline. Reconsider a full roster under the
 // campaign lock without reopening it to new participants.
+// Settlement is asynchronous. An on-time payment already fixes the bonus
+// window, even if the last balance credit or a refund decision is pending.
+// Use only with rechargeSeats: a completed full refund frees the seat.
+const rechargeTimelySeat = `(e.state='counted' OR (e.state='reserved' AND e.paid_at<=e.hold_until))`
+
+// Keep the admin summaries and the team list on the same boundary, also
+// when a worker finishes after the original group deadline.
+const rechargeSettlingTeam = `(CASE WHEN t.state IN ('open','opening') THEN
+    (SELECT count(*) FROM ` + rechargeSeats + ` e WHERE e.team_code=t.code AND ` + rechargeTimelySeat + `)
+      >= CASE WHEN t.state='opening' THEN 1 ELSE (c.rules->>'size')::int END
+    ELSE false END)`
+
 const rechargeSeatFunded = `e.funded`
 const rechargeReadyTeam = `(SELECT count(*) FROM ` + rechargeSeats + ` e
     WHERE e.team_code=t.code AND e.state='counted' AND ` + rechargeSeatFunded + `)=(c.rules->>'size')::int`

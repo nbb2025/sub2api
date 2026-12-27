@@ -56,9 +56,19 @@ func (h *PaymentHandler) AdminTeams(c *gin.Context) {
 	if !ok {
 		return
 	}
+	if id <= 0 {
+		response.BadRequest(c, "Invalid campaign id")
+		return
+	}
+	h.listAdminTeams(c, id)
+}
+
+func (h *PaymentHandler) AllAdminTeams(c *gin.Context) { h.listAdminTeams(c, 0) }
+
+func (h *PaymentHandler) listAdminTeams(c *gin.Context, id int64) {
 	page, _ := strconv.Atoi(c.DefaultQuery("page", "1"))
 	c.Header("Cache-Control", "private, no-store")
-	data, err := h.paymentService.AdminTeams(c.Request.Context(), id, c.Query("state"), c.Query("q"), page)
+	data, err := h.paymentService.AdminTeams(c.Request.Context(), id, c.Query("state"), c.Query("q"), c.Query("listing"), page)
 	if err != nil {
 		response.ErrorFrom(c, err)
 		return

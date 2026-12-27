@@ -48,9 +48,9 @@ func TestRechargeManagementPostgres(t *testing.T) {
 	run(`CREATE TABLE users(id bigint PRIMARY KEY,email text,status text DEFAULT 'active',deleted_at timestamptz);
  CREATE TABLE payment_provider_instances(id bigint PRIMARY KEY,provider_key varchar(30));
  CREATE TABLE user_affiliate_ledger(id bigint,user_id bigint,action text,amount numeric,created_at timestamptz);
- CREATE TABLE redeem_codes(id bigint,value numeric,type text,used_by bigint,status text);
+ CREATE TABLE redeem_codes(id bigint,value numeric,type text,used_by bigint,status text,used_at timestamptz);
  INSERT INTO users(id,email) VALUES(1,'host@example.invalid'),(2,'guest@example.invalid'),(3,'other@example.invalid')`)
-	for _, name := range []string{"092_payment_orders.sql", "093_payment_audit_logs.sql", "254_recharge_campaigns.sql", "255_recharge_team_management.sql", "255_recharge_team_management.sql"} {
+	for _, name := range []string{"092_payment_orders.sql", "093_payment_audit_logs.sql", "102_add_out_trade_no_to_payment_orders.sql", "254_recharge_campaigns.sql", "255_recharge_team_management.sql", "255_recharge_team_management.sql"} {
 		raw, err := migrations.FS.ReadFile(name)
 		require.NoError(t, err)
 		run(string(raw))
@@ -95,6 +95,7 @@ func TestRechargeManagementPostgres(t *testing.T) {
 	overview, err := svc.RechargeOverview(ctx, 1)
 	require.NoError(t, err)
 	require.Len(t, overview.Plazas, 1)
+	require.Equal(t, "CNY", overview.Plazas[0].Currency)
 	require.Equal(t, public, overview.Mine[0].Listing)
 	require.EqualValues(t, 1, overview.Mine[0].Revision)
 	require.True(t, overview.Mine[0].IsHost)
@@ -108,10 +109,18 @@ func TestRechargeManagementPostgres(t *testing.T) {
 	require.NoError(t, edit(9, true, 2, TeamEdit{Listing: &public, SprintUntil: &until, Expires: &later, Note: &note}))
 	list(1)
 	require.Error(t, edit(9, true, 2, TeamEdit{Listing: &hidden}))
-	page, err := svc.AdminTeams(ctx, 1, "open", "host@example.invalid", 1)
+	page, err := svc.AdminTeams(ctx, 1, "open", "host@example.invalid", "", 1)
 	require.NoError(t, err)
 	require.Equal(t, 1, page.Total)
 	require.Contains(t, string(page.Items[0]), "internal note")
+	run("UPDATE payment_orders SET recharge_code='PAY-1-87542' WHERE id=1")
+	page, err = svc.AdminTeams(ctx, 0, "", "PAY-1-87542", "", 1)
+	require.NoError(t, err)
+	require.Equal(t, 1, page.Total)
+	require.NotContains(t, string(page.Items[0]), "PAY-1-87542")
+	page, err = svc.AdminTeams(ctx, 0, "", "PAY-1-87543", "", 1)
+	require.NoError(t, err)
+	require.Zero(t, page.Total)
 	join := func(n, uid int64, action string) error {
 		tx, err := c.Tx(ctx)
 		require.NoError(t, err)
@@ -134,22 +143,72 @@ func TestRechargeManagementPostgres(t *testing.T) {
 	one := 1
 	closeTeam := TeamEdit{Close: true, Paid: &one, Reason: "confirmed close"}
 	require.Error(t, edit(9, true, 3, closeTeam))
-	run("UPDATE recharge_entries SET state='released' WHERE order_id=2")
+	// All three paid on time. Delay the third balance credit and the worker,
+	// then attempt to change the bonus window in this interval.
+	require.NoError(t, join(3, 3, "plaza"))
+	run(`UPDATE payment_orders SET status='COMPLETED',paid_at=now(),out_trade_no='ext-test-2' WHERE id=2;
+	UPDATE recharge_entries SET state='counted' WHERE order_id=2;
+	UPDATE payment_orders SET status='PAID',paid_at=now() WHERE id=3`)
+	next := time.Now().Add(2 * time.Hour)
+	require.ErrorContains(t, edit(9, true, 3, TeamEdit{SprintUntil: &next}), "已满")
+	further := time.Now().Add(5 * time.Hour)
+	require.ErrorContains(t, edit(9, true, 3, TeamEdit{Expires: &further}), "已满")
+	page, err = svc.AdminTeams(ctx, 0, "settling", "ext-test-2", "public", 1)
+	require.NoError(t, err)
+	require.Equal(t, 1, page.Total)
+	require.Contains(t, string(page.Items[0]), "internal note")
+	require.Contains(t, string(page.Items[0]), "ext-test-2")
+	require.Contains(t, string(page.Items[0]), "campaign")
+	overview, err = svc.RechargeOverview(ctx, 1)
+	require.NoError(t, err)
+	require.True(t, overview.Mine[0].Settling)
+	stats, err := svc.AdminCampaigns(ctx)
+	require.NoError(t, err)
+	require.Len(t, stats, 2)
+	var counts struct{ Active, Listed, Settling int }
+	require.NoError(t, json.Unmarshal(stats[1], &counts))
+	require.Equal(t, 1, counts.Settling)
+	require.Zero(t, counts.Active)
+	require.Zero(t, counts.Listed)
+	run(`UPDATE recharge_teams SET expires_at=now()-interval '1 second' WHERE code='internal'`)
+	page, err = svc.AdminTeams(ctx, 0, "ended", "", "", 1)
+	require.NoError(t, err)
+	require.Zero(t, page.Total)
+	page, err = svc.AdminTeams(ctx, 1, "settling", "", "", 1)
+	require.NoError(t, err)
+	require.Equal(t, 1, page.Total)
+	// A successful full refund removes the seat from the eligible roster.
+	run(`UPDATE recharge_teams SET expires_at=now()+interval '4 hours' WHERE code='internal';
+	UPDATE payment_orders SET status='REFUNDED',refund_amount=amount,refund_at=now() WHERE id IN (2,3)`)
+	page, err = svc.AdminTeams(ctx, 0, "open", "PAY-3", "public", 1)
+	require.NoError(t, err)
+	require.Equal(t, 1, page.Total)
+	require.Contains(t, string(page.Items[0]), "REFUNDED")
+	require.Contains(t, string(page.Items[0]), "ext-test-2")
+	_, err = svc.AdminTeams(ctx, 0, "open", "", "bogus", 1)
+	require.Error(t, err)
+	run("UPDATE recharge_entries SET state='released' WHERE order_id IN (2,3)")
 	require.NoError(t, edit(9, true, 3, closeTeam))
 	list(0)
-	require.Error(t, join(3, 3, "plaza"))
+	require.Error(t, join(4, 3, "plaza"))
 	require.Error(t, edit(9, true, 4, TeamEdit{Listing: &public}))
-	page, err = svc.AdminTeams(ctx, 1, "ended", "1", 1)
+	page, err = svc.AdminTeams(ctx, 1, "ended", "1", "", 1)
 	require.NoError(t, err)
 	require.Equal(t, 1, page.Total)
 	run(`INSERT INTO payment_orders(id,user_id,amount,pay_amount,expires_at,status) VALUES(55,3,18,90,now(),'FAILED');
 	INSERT INTO recharge_teams(code,campaign_id,host_user_id,price,state,expires_at) VALUES('failed',1,3,'{}','expired',now());
 	INSERT INTO recharge_entries(order_id,campaign_id,user_id,team_code,state,hold_until) VALUES(55,1,3,'failed','released',now())`)
-	page, err = svc.AdminTeams(ctx, 1, "unstarted", "PAY-55", 1)
+	page, err = svc.AdminTeams(ctx, 1, "unstarted", "PAY-55", "", 1)
 	require.NoError(t, err)
 	require.Equal(t, 1, page.Total)
 	require.Contains(t, string(page.Items[0]), "FAILED")
-	page, err = svc.AdminTeams(ctx, 1, "ended", "", 1)
+	page, err = svc.AdminTeams(ctx, 0, "", "#3", "", 1)
+	require.NoError(t, err)
+	require.Equal(t, 2, page.Total)
+	page, err = svc.AdminTeams(ctx, 0, "", "PAY-3", "", 1)
+	require.NoError(t, err)
+	require.Equal(t, 1, page.Total)
+	page, err = svc.AdminTeams(ctx, 1, "ended", "", "", 1)
 	require.NoError(t, err)
 	require.Equal(t, 1, page.Total)
 	run(`INSERT INTO user_affiliate_ledger VALUES(1,1,'transfer',5,now()-interval '3h');
@@ -177,4 +236,29 @@ func TestRechargeManagementPostgres(t *testing.T) {
 	require.NoError(t, err)
 	require.EqualValues(t, 5, total)
 	require.Equal(t, "draw_reward", history[0].Type)
+
+	// Only the user's existing manual adjustment can supplement the team
+	// reward. Replayed, malformed or unrelated audit entries have no effect.
+	run(`UPDATE recharge_teams SET state='won' WHERE code='internal';
+	INSERT INTO redeem_codes VALUES (81,20,'admin_balance',1,'used',now()),(82,20,'admin_balance',2,'used',now()),(83,10,'admin_balance',1,'used',now());
+	INSERT INTO payment_audit_logs(order_id,action,detail)
+	SELECT '1','TEAM_SPRINT_MAKEUP', jsonb_build_object('team','db3613af-f98d-46be-8329-8b119481de30','bonus_cents',2000,'adjustment_id',x)::text FROM unnest(ARRAY[81,81,82,83,84]) x;
+	INSERT INTO payment_audit_logs(order_id,action,detail) VALUES('1','TEAM_SPRINT_MAKEUP','bad-data')`)
+	page, err = svc.AdminTeams(ctx, 0, "won", "", "", 1)
+	require.NoError(t, err)
+	require.Len(t, page.Items, 1)
+	require.Contains(t, string(page.Items[0]), `"makeup":2000`)
+	require.NotContains(t, string(page.Items[0]), "adjustment_id")
+	overview, err = svc.RechargeOverview(ctx, 1)
+	require.NoError(t, err)
+	require.EqualValues(t, 2000, overview.Mine[0].Makeup)
+	rewards, err := json.Marshal(overview.Rewards)
+	require.NoError(t, err)
+	require.Equal(t, 1, strings.Count(string(rewards), `"makeup":2000`))
+	require.NotContains(t, string(rewards), "adjustment_id")
+	other, err := svc.RechargeOverview(ctx, 2)
+	require.NoError(t, err)
+	rewards, err = json.Marshal(other.Rewards)
+	require.NoError(t, err)
+	require.NotContains(t, string(rewards), "makeup")
 }

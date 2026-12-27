@@ -14,6 +14,15 @@ afterEach(() => vi.restoreAllMocks())
 
 const endpoint = '/admin/payment/campaigns'
 describe('recharge campaigns', () => {
+  it('allows global team lookup without knowing the activity', async () => {
+    const wrapper = mount(RechargeCampaigns)
+    await flushPromises()
+    api.get.mockResolvedValue({data:{items:[],total:0}})
+    await wrapper.findAll('button').find(b=>b.text()==='全部拼团')!.trigger('click')
+    await flushPromises()
+    expect(api.get).toHaveBeenLastCalledWith('/admin/payment/teams',{params:{page:1,state:'',q:''}})
+    expect(wrapper.text()).toContain('没有符合条件的拼团')
+  })
   it.each([
     ['discount', { off: 10, gift: 0, size: 3, prizes: [] }],
     ['fixed', { off: 0, gift: 300, size: 3, prizes: [] }],

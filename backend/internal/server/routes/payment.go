@@ -104,6 +104,7 @@ func RegisterPaymentRoutes(
 	{
 		// Dashboard
 		adminGroup.GET("/campaigns", adminPaymentHandler.Campaigns)
+		adminGroup.GET("/teams", adminPaymentHandler.AllAdminTeams)
 		adminGroup.GET("/campaigns/:id/teams", adminPaymentHandler.AdminTeams)
 		adminGroup.PUT("/campaigns/:id/teams/:team", adminPaymentHandler.EditTeam)
 		adminGroup.PUT("/campaigns/:id/plaza", adminPaymentHandler.SetPlaza)

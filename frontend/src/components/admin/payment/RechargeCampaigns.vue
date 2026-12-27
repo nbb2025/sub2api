@@ -32,6 +32,7 @@ interface Campaign {
   rules: Rules
   enabled: boolean
   active?: number
+  settling?: number
   listed?: number
   opened: number
   won: number
@@ -59,7 +60,13 @@ const draft = reactive({
 })
 const creating = ref(false)
 const expanded = ref<number>()
-function manage(id:number) { expanded.value = expanded.value===id ? undefined : id }
+const allTeams = ref(false)
+const managementKey = ref(0)
+function showAllTeams() {
+  expanded.value=undefined
+  allTeams.value=!allTeams.value
+}
+function manage(id:number) { allTeams.value=false; expanded.value = expanded.value===id ? undefined : id }
 function togglePlaza(item: Campaign) {
   const enabled=!item.plaza_enabled
   if(!window.confirm(enabled
@@ -76,6 +83,7 @@ function copyCampaign(item:Campaign) {
     capacity:r.capacity||10,limit:r.limit,start:localTime(new Date()),end:localTime(new Date(Date.now()+7*86400000)),
     prizes:r.prizes?.length?r.prizes.map(p=>({credit:p.cents/100,count:p.count})):[{credit:1,count:10}]})
   creating.value=true
+  allTeams.value=false
   expanded.value=undefined
   window.requestAnimationFrame(()=>document.getElementById('recharge-draft')?.scrollIntoView({block:'start'}))
 }
@@ -97,13 +105,14 @@ function terms(r: Rules) {
     r.leader && l('团长抽奖','Host draw'), r.report && l('战报','Report'),
     r.permanent_aff && l('永久 AFF','Permanent AFF')].filter(Boolean).join(' · ')
 }
-async function run(action?: () => Promise<void>) {
+async function run(action?: () => Promise<void>, refreshTeams = true) {
   if (busy.value) return
   busy.value = true
   error.value = ''
   try {
     await action?.()
     campaigns.value = (await apiClient.get<Campaign[]>(base)).data
+    if (refreshTeams) managementKey.value++
   } catch (e) {
     error.value = (e as { message?: string })?.message || l('操作失败，请刷新重试','Failed to update. Refresh and retry.')
   } finally { busy.value = false }
@@ -142,11 +151,13 @@ onMounted(() => void run())
   <section class="card space-y-4 p-5">
     <header class="flex flex-wrap items-center justify-between gap-3">
       <h2 class="font-semibold">{{ l('充值活动','Top-up campaigns') }}</h2>
-      <div class="flex gap-2">
+      <div class="flex flex-wrap gap-2">
+        <button class="btn btn-secondary" :aria-expanded="allTeams" :disabled="busy" @click="showAllTeams">{{ allTeams?l('收起全部拼团','Collapse groups'):l('全部拼团','All groups') }}</button>
         <button class="btn btn-secondary" :disabled="busy" @click="run()">{{ l('刷新','Refresh') }}</button>
         <button class="btn btn-primary" :disabled="busy" @click="creating=!creating">{{ creating? l('取消','Cancel') : l('新建活动','New campaign') }}</button>
       </div>
     </header>
+    <RechargeTeams v-if="allTeams" :key="managementKey" @changed="run(undefined,false)" />
     <p v-if="error" class="text-sm text-red-500" role="alert">{{ error }}</p>
     <form id="recharge-draft" v-if="creating" class="space-y-4" @submit.prevent="save">
       <div class="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
@@ -219,9 +230,9 @@ onMounted(() => void run())
           {{ l('参与订单','Orders') }} {{ item.paid }} ·
           <template v-if="item.rules.kind==='draw'">{{ l('已抽','Drawn') }} {{ item.draws }}</template>
           <template v-else>{{ l('成团 / 开团','Full / Started') }} {{ item.won }} / {{ item.opened }}
-            · {{ l('进行中','Active') }} {{ item.active ?? 0 }} · {{ l('已设公开','Listed') }} {{ item.listed ?? 0 }}</template>
+            · {{ l('进行中','Active') }} {{ item.active ?? 0 }} · {{ l('结算中','Settling') }} {{ item.settling ?? 0 }} · {{ l('已设公开','Listed') }} {{ item.listed ?? 0 }}</template>
           <template v-if="item.rules.card_rate"> · {{ l('已发团卡','Cards issued') }} {{ item.cards }}</template>
-          · {{ l('已发放','Credited') }} {{ money(item.credited) }} · {{ l('待发','Pending') }} {{ item.pending }}
+          · {{ l('系统已发放','Campaign credits') }} {{ money(item.credited) }} · {{ l('待发','Pending') }} {{ item.pending }}
         </p>
       </div>
       <button :disabled="busy" class="btn" :class="item.enabled?'btn-secondary':'btn-primary'" @click="toggle(item)">{{ item.enabled ? l('暂停','Pause') : l('开启','Enable') }}</button>
@@ -235,7 +246,7 @@ onMounted(() => void run())
         </template>
         <button class="btn btn-secondary" :disabled="busy" @click="copyCampaign(item)">{{ l('复制为新活动','Duplicate campaign') }}</button>
       </div>
-      <RechargeTeams v-if="expanded===item.id" :campaign="item" />
+      <RechargeTeams v-if="expanded===item.id" :key="managementKey" :campaign="item" @changed="run(undefined,false)" />
     </article>
   </section>
 </template>
