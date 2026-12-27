@@ -142,6 +142,7 @@ func normalizeOpenAIResponsesLegacyIngressForUpstream(cfg *config.Config, body [
 
 type convertedLegacyResponsesMessages struct {
 	input              any
+	textFormat         json.RawMessage
 	instructions       string
 	maxOutputTokens    *int
 	temperature        *float64
@@ -175,6 +176,9 @@ func convertLegacyResponsesMessages(cfg *config.Config, body []byte, upstreamMod
 		return converted, fmt.Errorf("decode normalized legacy Responses input: %w", err)
 	}
 
+	if responsesRequest.Text != nil {
+		converted.textFormat = responsesRequest.Text.Format
+	}
 	converted.instructions = strings.TrimSpace(responsesRequest.Instructions)
 	converted.maxOutputTokens = responsesRequest.MaxOutputTokens
 	converted.temperature = responsesRequest.Temperature
@@ -192,6 +196,12 @@ func convertLegacyResponsesMessages(cfg *config.Config, body []byte, upstreamMod
 	converted.hasChatTools = hasChatStyleTools(rawRequest) || rawRequest["functions"] != nil
 	if converted.hasChatTools && len(responsesRequest.Tools) > 0 {
 		converted.tools = responsesRequest.Tools
+	} else if _, ok := rawRequest["web_search_options"].(map[string]any); ok {
+		converted.tools, err = legacySearchTools(rawRequest["tools"], responsesRequest.Tools)
+		if err != nil {
+			return converted, err
+		}
+		converted.hasChatTools = true
 	}
 	converted.hasChatToolChoice = hasChatStyleToolChoice(rawRequest) || rawRequest["function_call"] != nil
 	if converted.hasChatToolChoice && len(responsesRequest.ToolChoice) > 0 {
@@ -202,6 +212,44 @@ func convertLegacyResponsesMessages(cfg *config.Config, body []byte, upstreamMod
 		converted.toolChoice = choice
 	}
 	return converted, nil
+}
+
+// A legacy messages request may carry native Responses tools. Merge the
+// normalized search options without replacing those tools or adding a
+// second unrestricted search tool beside an existing restricted one.
+func legacySearchTools(raw any, converted []apicompat.ResponsesTool) ([]any, error) {
+	tools, ok := raw.([]any)
+	if raw != nil && !ok {
+		return nil, fmt.Errorf("legacy web_search_options requires a tools array")
+	}
+	searches := make([]apicompat.ResponsesTool, 0, 1)
+	for _, t := range converted {
+		if t.Type == "web_search" {
+			searches = append(searches, t)
+		}
+	}
+	for _, item := range tools {
+		tool, _ := item.(map[string]any)
+		kind := strings.ToLower(strings.TrimSpace(firstNonEmptyString(tool["type"])))
+		if !strings.HasPrefix(kind, "web_search") && kind != "google_search" {
+			continue
+		}
+		if len(searches) == 0 {
+			return nil, fmt.Errorf("legacy web search options cannot be matched to tools")
+		}
+		payload, err := json.Marshal(searches[0].WebSearchToolOptions)
+		if err != nil {
+			return nil, err
+		}
+		if err := json.Unmarshal(payload, &tool); err != nil {
+			return nil, err
+		}
+		searches = searches[1:]
+	}
+	for _, search := range searches {
+		tools = append(tools, search)
+	}
+	return tools, nil
 }
 
 func hasChatStyleTools(request map[string]any) bool {
@@ -248,7 +296,7 @@ func applyLegacyResponsesTopLevelFields(request map[string]any, legacy converted
 	if legacy.instructions != "" && strings.TrimSpace(firstNonEmptyString(request["instructions"])) == "" {
 		request["instructions"] = legacy.instructions
 	}
-	if legacy.maxOutputTokens != nil {
+	if legacy.maxOutputTokens != nil && request["max_output_tokens"] == nil {
 		request["max_output_tokens"] = *legacy.maxOutputTokens
 	}
 	if legacy.temperature != nil {
@@ -257,8 +305,23 @@ func applyLegacyResponsesTopLevelFields(request map[string]any, legacy converted
 	if legacy.topP != nil {
 		request["top_p"] = *legacy.topP
 	}
+	if len(legacy.textFormat) > 0 {
+		text, ok := request["text"].(map[string]any)
+		if request["text"] == nil {
+			text = map[string]any{}
+			request["text"] = text
+			ok = true
+		}
+		if ok {
+			if text["format"] == nil {
+				text["format"] = legacy.textFormat
+			}
+			delete(request, "response_format")
+		}
+	}
 	if legacy.hasChatTools && legacy.tools != nil {
 		request["tools"] = legacy.tools
+		delete(request, "web_search_options")
 	}
 	if legacy.hasReasoningEffort && legacy.reasoning != nil {
 		request["reasoning"] = legacy.reasoning

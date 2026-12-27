@@ -7,9 +7,8 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// #6569: Anthropic rejects thinking.budget_tokens >= max_tokens. The matrix
-// mirrors the reported probes on claude-opus-4-6, where every effort above
-// medium returned 400 without max_output_tokens (Codex never sends it).
+// #6569: Manual budgets must be lower than max_tokens. Keep the legacy
+// Messages-provider matrix and exercise the same caps on Opus 4.6 below.
 func TestResponsesToAnthropicRequestKeepsMaxTokensAboveThinkingBudget(t *testing.T) {
 	intPtr := func(v int) *int { return &v }
 	tests := []struct {
@@ -33,7 +32,7 @@ func TestResponsesToAnthropicRequestKeepsMaxTokensAboveThinkingBudget(t *testing
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			out, err := ResponsesToAnthropicRequest(&ResponsesRequest{
-				Model:           "claude-opus-4-6",
+				Model:           "third-party-messages",
 				Input:           json.RawMessage(`"hi"`),
 				MaxOutputTokens: tt.maxOutput,
 				Reasoning:       &ResponsesReasoning{Effort: tt.effort},
@@ -45,6 +44,26 @@ func TestResponsesToAnthropicRequestKeepsMaxTokensAboveThinkingBudget(t *testing
 			require.Equal(t, tt.wantBudget, out.Thinking.BudgetTokens)
 			require.Equal(t, tt.wantMaxTokens, out.MaxTokens)
 			require.Greater(t, out.MaxTokens, out.Thinking.BudgetTokens)
+
+			// Claude 4.6 supports adaptive mode. It needs no manual budget
+			// and must not turn xhigh into the costlier max.
+			out, err = ResponsesToAnthropicRequest(&ResponsesRequest{
+				Model: "claude-opus-4-6", Input: json.RawMessage(`"hi"`),
+				MaxOutputTokens: tt.maxOutput, Reasoning: &ResponsesReasoning{Effort: tt.effort},
+			})
+			if tt.effort == "xhigh" {
+				require.ErrorContains(t, err, "reasoning effort")
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, "adaptive", out.Thinking.Type)
+			require.Zero(t, out.Thinking.BudgetTokens)
+			require.Equal(t, tt.effort, out.OutputConfig.Effort)
+			if tt.maxOutput == nil {
+				require.Equal(t, 8192, out.MaxTokens)
+			} else {
+				require.Equal(t, *tt.maxOutput, out.MaxTokens)
+			}
 		})
 	}
 }
@@ -72,4 +91,55 @@ func TestEnsureMaxTokensAboveThinkingBudgetIgnoresNonEnabledThinking(t *testing.
 	noThinking := &AnthropicRequest{MaxTokens: 100}
 	ensureMaxTokensAboveThinkingBudget(noThinking)
 	require.Equal(t, 100, noThinking.MaxTokens)
+}
+
+func TestResponsesToAnthropicClaudeExplicitReasoningCaps(t *testing.T) {
+	for _, model := range []string{"claude-opus-4-7", "anthropic/claude-opus-4.8", "claude-opus-5", "claude-sonnet-5", "claude-opus-5-6", "claude-fable-5-1", "claude-mythos-5"} {
+		for _, cap := range []int{1, 32, 512, 1024, 1025, 8192, 32000} {
+			out, err := ResponsesToAnthropicRequest(&ResponsesRequest{
+				Model: model, Input: json.RawMessage(`"hi"`), MaxOutputTokens: &cap, Reasoning: &ResponsesReasoning{Effort: "xhigh"},
+			})
+			require.NoError(t, err, model)
+			require.Equal(t, cap, out.MaxTokens, model)
+			require.Equal(t, "adaptive", out.Thinking.Type, model)
+			require.Zero(t, out.Thinking.BudgetTokens, model)
+			require.Equal(t, "xhigh", out.OutputConfig.Effort, model)
+		}
+	}
+	for _, cap := range []int{1, 512, 1024, 1025, 8192, 10240, 12000} {
+		out, err := ResponsesToAnthropicRequest(&ResponsesRequest{
+			Model: "claude-opus-4-5-20251101", Input: json.RawMessage(`"hi"`), MaxOutputTokens: &cap, Reasoning: &ResponsesReasoning{Effort: "high"},
+		})
+		if cap <= 1024 {
+			require.ErrorContains(t, err, "more than 1024")
+			require.Nil(t, out)
+			continue
+		}
+		require.NoError(t, err)
+		require.Equal(t, cap, out.MaxTokens)
+		require.Equal(t, "enabled", out.Thinking.Type)
+		require.GreaterOrEqual(t, out.Thinking.BudgetTokens, 1024)
+		require.Less(t, out.Thinking.BudgetTokens, cap)
+		require.Equal(t, "high", out.OutputConfig.Effort)
+	}
+}
+
+func TestResponsesToAnthropicClaudeNoneAndInvalidEffort(t *testing.T) {
+	for _, model := range []string{"claude-opus-4-5", "claude-sonnet-4-5", "claude-haiku-4-5", "claude-opus-4-6", "claude-sonnet-4-6", "claude-opus-4-7", "claude-opus-4-8", "claude-opus-5", "claude-sonnet-5", "claude-haiku-5-5"} {
+		req := &ResponsesRequest{Model: model, Input: json.RawMessage(`"hi"`), Reasoning: &ResponsesReasoning{Effort: "none"}}
+		out, err := ResponsesToAnthropicRequest(req)
+		require.NoError(t, err, model)
+		require.Equal(t, "disabled", out.Thinking.Type, model)
+		require.Zero(t, out.Thinking.BudgetTokens, model)
+		if out.OutputConfig != nil {
+			require.Equal(t, "low", out.OutputConfig.Effort, model)
+		}
+		req.Reasoning.Effort = "surprise"
+		_, err = ResponsesToAnthropicRequest(req)
+		require.ErrorContains(t, err, "reasoning effort", model)
+	}
+	for _, model := range []string{"claude-opus-5-5", "claude-sonnet-5-5", "claude-opus-5-6", "claude-sonnet-5-6", "claude-mythos-preview", "claude-fable-5", "claude-mythos-5-1"} {
+		_, err := ResponsesToAnthropicRequest(&ResponsesRequest{Model: model, Input: json.RawMessage(`"hi"`), Reasoning: &ResponsesReasoning{Effort: "none"}})
+		require.ErrorContains(t, err, "reasoning effort", model)
+	}
 }

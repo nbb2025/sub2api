@@ -1293,7 +1293,7 @@ type openAIRequestView struct {
 	ResponseFormatType        string
 	MaxOutputTokens           gjson.Result
 	MaxTokens                 gjson.Result
-	HasMaxCompletionTokens    bool
+	MaxCompletionTokens       gjson.Result
 	HasPromptCacheRetention   bool
 	HasSafetyIdentifier       bool
 	HasPromptCacheOptions     bool
@@ -1455,7 +1455,7 @@ func newOpenAIRequestView(body []byte) openAIRequestView {
 			}
 		case "max_completion_tokens":
 			if seen&maxCompletionTokensField == 0 {
-				view.HasMaxCompletionTokens = true
+				view.MaxCompletionTokens = value
 				seen |= maxCompletionTokensField
 			}
 		case "prompt_cache_retention":
@@ -1974,6 +1974,39 @@ func normalizeOpenAIOAuthResponsesCompatibilityBody(body []byte) ([]byte, bool, 
 		}
 	}
 	return normalized, changed, nil
+}
+
+// Validate explicit none against the effective upstream ID before the
+// legacy Codex placeholder filter can erase it. Other providers, custom
+// slugs and passthrough requests keep their existing behavior.
+func normalizeResolvedOpenAIResponsesRequest(account *Account, body []byte, model string) ([]byte, error) {
+	if account != nil && account.IsOpenAI() && !account.IsOpenAIPassthroughEnabled() && requiresFixedOpenAIReasoning(model) {
+		view := parseRawJSONView(body)
+		for _, path := range []string{"reasoning.effort", "reasoning_effort"} {
+			effort := view.Get(path)
+			if effort.Type == gjson.String && strings.EqualFold(strings.TrimSpace(effort.Str), "none") {
+				return body, errors.New("the selected model does not support reasoning effort \"none\"")
+			}
+		}
+	}
+	return normalizeGPT63ResponsesRequest(body, model)
+}
+
+func requiresFixedOpenAIReasoning(model string) bool {
+	id := strings.ToLower(strings.TrimSpace(model))
+	if gptProLevelsByID(id) != nil {
+		return true
+	}
+	// Accept only the exact family ID or a dated snapshot, not a
+	// similarly named model or a custom provider namespace.
+	if n := len(id); n > 11 && id[n-11] == '-' && isCodexDateSuffix(id[n-10:]) {
+		id = id[:n-11]
+	}
+	switch id {
+	case "gpt-6.1-sol", "gpt-6.2-sol", "gpt-6.2-astra":
+		return true
+	}
+	return false
 }
 
 func normalizeGPT63ResponsesRequest(body []byte, model string) ([]byte, error) {

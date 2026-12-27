@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -193,6 +194,7 @@ func TestOpenAIGatewayService_Forward_DecodedMutationKeepsLaterFieldDeletes(t *t
 	require.NoError(t, err)
 	require.NotNil(t, result)
 	require.False(t, gjson.GetBytes(upstream.lastBody, "max_completion_tokens").Exists())
+	require.Equal(t, int64(12), gjson.GetBytes(upstream.lastBody, "max_output_tokens").Int())
 	require.False(t, gjson.GetBytes(upstream.lastBody, "tools.0.format").Exists())
 	require.Equal(t, "png", gjson.GetBytes(upstream.lastBody, "tools.0.output_format").String())
 }
@@ -1181,4 +1183,54 @@ func TestSanitizeEmptyBase64InputImagesInOpenAIBody(t *testing.T) {
 			]}
 		]
 	}`, string(body))
+}
+
+func TestOpenAIResponsesMaxOutputTokenAliases(t *testing.T) {
+	const native = `"max_output_tokens":1790,"max_completion_tokens":1780,"max_tokens":1800`
+	for _, tc := range []struct {
+		name, route, aliases, output, completion, legacy string
+	}{
+		{"omitted", "api-key", `"stream":false`, "", "", ""},
+		{"completion", "api-key", `"max_completion_tokens":1783`, "1783", "", ""},
+		{"native wins", "api-key", native, "1790", "", ""},
+		{"null native", "api-key", `"max_output_tokens":null,"max_tokens":1800,"max_completion_tokens":1780`, "1780", "", ""},
+		{"null completion", "api-key", `"max_tokens":1800,"max_completion_tokens":null`, "1800", "", ""},
+		{"null only", "api-key", `"max_completion_tokens":null`, "", "", ""},
+		{"compatibility endpoint", "relay", `"max_completion_tokens":38`, "38", "", ""},
+		{"fallback completion", "chat", `"max_completion_tokens":1783`, "", "1783", ""},
+		{"fallback legacy", "chat", `"max_tokens":1784`, "", "1784", ""},
+		{"fallback native wins", "chat", native, "", "1790", ""},
+		{"API key passthrough", "passthrough", native, "1790", "1780", "1800"},
+		{"API key passthrough alias only", "passthrough", `"max_completion_tokens":1783`, "", "1783", ""},
+		{"oauth keeps native", "oauth", native, "1790", "", ""},
+		{"oauth ignores Chat field", "oauth", `"max_completion_tokens":1783`, "", "", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			account := rawGPT56ResponsesAPIKeyAccount("sample", "gpt-6.3-astra")
+			switch tc.route {
+			case "api-key":
+				account.Credentials["base_url"] = "https://api.openai.com"
+			case "chat":
+				account.Extra["openai_responses_mode"] = "force_chat_completions"
+			case "passthrough":
+				account.Extra["openai_passthrough"] = true
+			case "oauth":
+				account = rawGPT56ResponsesOAuthAccount("sample", "gpt-6.3-astra")
+			}
+			upstream := &httpUpstreamRecorder{err: errors.New("stop after recording outbound request")}
+			svc := &OpenAIGatewayService{cfg: &config.Config{}, httpUpstream: upstream}
+			body := []byte(`{"model":"sample","input":"hello","store":false,` + tc.aliases + `}`)
+			c, _ := gin.CreateTestContext(httptest.NewRecorder())
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+			SetOpenAIClientTransport(c, OpenAIClientTransportHTTP)
+			_, err := svc.Forward(context.Background(), c, account, body)
+			require.Error(t, err)
+			require.Len(t, upstream.requests, 1)
+			require.Equal(t, tc.output, gjson.GetBytes(upstream.lastBody, "max_output_tokens").Raw)
+			require.Equal(t, tc.completion, gjson.GetBytes(upstream.lastBody, "max_completion_tokens").Raw)
+			require.Equal(t, tc.legacy, gjson.GetBytes(upstream.lastBody, "max_tokens").Raw)
+			require.False(t, gjson.GetBytes(upstream.lastBody, "reasoning.effort").Exists())
+			require.False(t, gjson.GetBytes(upstream.lastBody, "reasoning.experimental.persistent").Exists())
+		})
+	}
 }

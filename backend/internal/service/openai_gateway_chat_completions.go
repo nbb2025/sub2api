@@ -1,6 +1,7 @@
 package service
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -170,7 +171,7 @@ func (s *OpenAIGatewayService) forwardAsChatCompletions(
 	switch s.resolveUpstreamProtocolFor(ctx, account, inbound, routingModel) {
 	case APIProtocolAnthropic:
 		if convertResponsesShape {
-			return s.forwardResponsesViaNativeAnthropic(ctx, c, account, body, "")
+			return s.forwardResponsesViaNativeAnthropic(ctx, c, account, body, body, "")
 		}
 		// CC 入站经 CC→Responses→Anthropic 转换链直通供应商原生 Anthropic 端点。
 		return s.forwardChatCompletionsViaNativeAnthropic(ctx, c, account, body, defaultMappedModel)
@@ -189,6 +190,11 @@ func (s *OpenAIGatewayService) forwardAsChatCompletions(
 	}
 	// 上游为 Responses（含 adaptive 下 Responses 形状入站且供应商有原生
 	// Responses 端点）：走下方 Chat Completions ↔ Responses 转换链。
+	if !isResponsesShape && account.IsOpenAI() && chatRequestsAudioOutput(body) {
+		const msg = "audio output requires a native Chat Completions route"
+		writeChatCompletionsError(c, http.StatusBadRequest, "invalid_request_error", msg)
+		return nil, errors.New(msg)
+	}
 	SetActualOpenAIUpstreamEndpoint(c, openAIResponsesUpstreamEndpoint)
 
 	startTime := time.Now()
@@ -1527,4 +1533,22 @@ func buildChatStreamErrorSSE(code, message string) string {
 		return "data: {\"error\":{\"type\":\"invalid_request_error\",\"code\":\"" + code + "\",\"message\":\"upstream error\"}}\n\n"
 	}
 	return "data: " + string(payload) + "\n\n"
+}
+
+// A native Chat endpoint can return audio. The Responses adapter only
+// serializes text output. Never accept an audio request and silently bill a
+// text-only completion. Native Chat has already returned before this check.
+func chatRequestsAudioOutput(body []byte) bool {
+	if !bytes.Contains(body, []byte(`"audio"`)) && !JSONMayEscapePlainASCII(body) {
+		return false
+	}
+	if audio := gjson.GetBytes(body, "audio"); audio.Type != gjson.Null {
+		return true
+	}
+	for _, modality := range gjson.GetBytes(body, "modalities").Array() {
+		if strings.EqualFold(strings.TrimSpace(modality.String()), "audio") {
+			return true
+		}
+	}
+	return false
 }

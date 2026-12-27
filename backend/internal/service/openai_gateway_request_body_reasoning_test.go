@@ -1,8 +1,14 @@
 package service
 
 import (
+	"context"
+	"errors"
+	"net/http"
+	"net/http/httptest"
 	"testing"
 
+	"github.com/Wei-Shaw/sub2api/internal/config"
+	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/tidwall/gjson"
@@ -426,4 +432,76 @@ func TestNormalizeOpenAIResponsesWebSocketCompatibilityBodyStripsReasoningConten
 	require.NoError(t, err)
 	require.False(t, changed)
 	require.JSONEq(t, string(body), string(normalized))
+}
+
+func TestOpenAIResponsesNoneEffectiveModel(t *testing.T) {
+	const nested = `"reasoning":{"effort":"none"}`
+	const top = `"reasoning_effort":" NONE "`
+	for _, tc := range []struct {
+		name, route, public, target, field string
+		denied                             bool
+	}{
+		{"mapped Astra", "relay", "public", "gpt-6.2-astra", nested, true},
+		{"Sol official", "official", "gpt-6.2-sol", "gpt-6.2-sol", top, true},
+		{"Sol OAuth", "oauth", "public", "gpt-6.1-sol", nested, true},
+		{"Astra snapshot spelling", "relay", "public", "gpt-6.2-astra-2026-01-01", nested, true},
+		{"5 Pro", "relay", "public", "gpt-5-pro", nested, true},
+		{"5.2 Pro snapshot", "official", "public", "gpt-5.2-pro-2025-12-11", nested, true},
+		{"5.4 Pro snapshot", "official", "public", "gpt-5.4-pro-2026-03-05", top, true},
+		{"5.5 Pro", "relay", "public", "gpt-5.5-pro", top, true},
+		{"5.5 Pro snapshot", "official", "public", "gpt-5.5-pro-2026-04-23", nested, true},
+		{"valid explicit medium", "official", "public", "gpt-5.4-pro", `"reasoning":{"effort":"medium"}`, false},
+		{"omitted effort", "relay", "public", "gpt-6.1-sol", `"stream":false`, false},
+		{"mapped away", "official", "gpt-6.2-astra", "gpt-6.1-terra", nested, false},
+		{"Pro OAuth mapped to ordinary", "oauth", "public", "gpt-5.4-pro", nested, false},
+		{"ordinary GPT", "official", "public", "gpt-5.4", nested, false},
+		{"other provider", "relay", "public", "claude-opus-5-6", nested, false},
+		{"legacy placeholder", "relay", "public", "custom-model", nested, false},
+		{"suffix lookalike", "relay", "public", "gpt-6.2-astra-custom", nested, false},
+		{"unknown Pro revision", "relay", "public", "gpt-5.4-pro-2026-01-01", nested, false},
+		{"custom namespace", "relay", "public", "custom/gpt-5.4-pro", nested, false},
+		{"API key passthrough", "pass", "gpt-6.2-astra", "gpt-6.2-astra", nested, false},
+		{"Pro passthrough", "pass", "gpt-5.5-pro", "gpt-5.5-pro", nested, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			account := rawGPT56ResponsesAPIKeyAccount(tc.public, tc.target)
+			switch tc.route {
+			case "official":
+				account.Credentials["base_url"] = "https://api.openai.com"
+			case "oauth":
+				account = rawGPT56ResponsesOAuthAccount(tc.public, tc.target)
+			case "pass":
+				account.Extra["openai_passthrough"] = true
+			}
+			upstream := &httpUpstreamRecorder{err: errors.New("stop after recording outbound request")}
+			svc := &OpenAIGatewayService{cfg: &config.Config{}, httpUpstream: upstream}
+			body := []byte(`{"model":"` + tc.public + `","input":"hello","store":false,` + tc.field + `}`)
+			rec := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(rec)
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+			SetOpenAIClientTransport(c, OpenAIClientTransportHTTP)
+			_, err := svc.Forward(context.Background(), c, account, body)
+			require.Error(t, err)
+			if tc.denied {
+				require.Empty(t, upstream.requests)
+				require.Equal(t, http.StatusBadRequest, rec.Code)
+				require.Equal(t, "invalid_request_error", gjson.Get(rec.Body.String(), "error.type").String())
+				require.Contains(t, gjson.Get(rec.Body.String(), "error.message").String(), "none")
+				return
+			}
+			require.Len(t, upstream.requests, 1)
+			effort := gjson.GetBytes(upstream.lastBody, "reasoning.effort")
+			if tc.route == "pass" || tc.route == "official" || tc.route == "oauth" {
+				require.Equal(t, gjson.GetBytes(body, "reasoning.effort").String(), effort.String())
+			} else {
+				require.False(t, effort.Exists())
+			}
+		})
+	}
+	for _, platform := range []string{PlatformAnthropic, PlatformGemini, PlatformDeepseek} {
+		body := []byte(`{"model":"gpt-6.2-astra","reasoning":{"effort":"none"}}`)
+		out, err := normalizeResolvedOpenAIResponsesRequest(&Account{Platform: platform}, body, "gpt-6.2-astra")
+		require.NoError(t, err)
+		require.Equal(t, body, out)
+	}
 }

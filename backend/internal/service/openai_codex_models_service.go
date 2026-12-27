@@ -530,8 +530,8 @@ func newConfiguredCodexModelDescriptor(modelID string) configuredCodexModelDescr
 		descriptor.ServiceTiers = configuredCodexServiceTiersForModel(modelID)
 		if isOpenAICodexReasoningGPTModel(modelID) {
 			defaultReasoningLevel := "medium"
-			if isGPT55ProCatalogModel(modelID) {
-				defaultReasoningLevel = "high"
+			if levels := gptProCatalogLevels(modelID); levels != nil {
+				defaultReasoningLevel = catalogDefaultEffort(modelID, levels, "")
 			} else if getNormalizedCodexModel(modelID) == "gpt-5.6-sol" || openai.IsGPT61SolModelSpelling(modelID) {
 				defaultReasoningLevel = "low"
 			}
@@ -691,9 +691,9 @@ func claudeCodexDefaultReasoningLevel(levels []configuredCodexReasoningLevel) st
 }
 
 func configuredCodexGPTReasoningLevels(modelID string) []configuredCodexReasoningLevel {
-	if isGPT55ProCatalogModel(modelID) {
-		levels := make([]configuredCodexReasoningLevel, 0, 3)
-		for _, effort := range CatalogThinkingLevels(modelID, nil) {
+	if pro := gptProCatalogLevels(modelID); pro != nil {
+		levels := make([]configuredCodexReasoningLevel, 0, len(pro))
+		for _, effort := range pro {
 			levels = append(levels, configuredCodexReasoningLevel{Effort: effort, Description: configuredCodexReasoningLevelDescription(effort)})
 		}
 		return levels
@@ -2993,6 +2993,11 @@ func (d configuredCodexModelDescriptor) MarshalJSON() ([]byte, error) {
 		return nil, err
 	}
 	for key, value := range official {
+		// A policy or a negative capability may have removed all levels.
+		// Do not resurrect the snapshot's default via omitempty.
+		if key == "default_reasoning_level" && d.DefaultReasoningLevel == nil {
+			continue
+		}
 		if _, exists := fields[key]; !exists {
 			fields[key] = value
 		}

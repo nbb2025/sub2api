@@ -1984,3 +1984,44 @@ func TestBufferedResponseAccumulator_IgnoresNonFunctionCallItems(t *testing.T) {
 
 	assert.False(t, acc.HasContent())
 }
+
+func TestChatCompletionsToResponses_WebSearchOptions(t *testing.T) {
+	for _, tc := range []struct{ name, request, tools string }{
+		{
+			"native chat location",
+			`{"web_search_options":{"search_context_size":"low","user_location":{"type":"approximate","approximate":{"city":"Paris","region":"IDF","country":"FR","timezone":"Europe/Paris","other":"do not promote"}}}}`,
+			`[{"type":"web_search","search_context_size":"low","user_location":{"type":"approximate","city":"Paris","region":"IDF","country":"FR","timezone":"Europe/Paris"}}]`,
+		},
+		{
+			"explicit restrictions survive",
+			`{"tools":[{"type":"web_search","filters":{"allowed_domains":["example.org"],"blocked_domains":["example.net"]},"user_location":{"type":"approximate","country":"CN"},"external_web_access":false,"search_context_size":"high","return_token_budget":"unlimited"}]}`,
+			`[{"type":"web_search","filters":{"allowed_domains":["example.org"],"blocked_domains":["example.net"]},"user_location":{"type":"approximate","country":"CN"},"external_web_access":false,"search_context_size":"high","return_token_budget":"unlimited"}]`,
+		},
+		{
+			"top level supplies defaults without duplicating tools",
+			`{"tools":[{"type":"function","function":{"name":"lookup"}},{"type":"web_search_preview","filters":{"allowed_domains":[]},"external_web_access":false,"search_context_size":"low"}],"web_search_options":{"user_location":{"type":"approximate","approximate":{"country":"FR"}},"search_context_size":"high","external_web_access":true}}`,
+			`[{"type":"function","name":"lookup","strict":false},{"type":"web_search","filters":{"allowed_domains":[]},"external_web_access":false,"search_context_size":"low","user_location":{"type":"approximate","country":"FR"}}]`,
+		},
+		{"empty object opts in", `{"web_search_options":{}}`, `[{"type":"web_search"}]`},
+		{"null is not opt in", `{"web_search_options":null}`, `null`},
+		{"omitted", `{}`, `null`},
+		{"ignored on non-search", `{"tools":[{"type":"function","function":{"name":"hello"},"filters":{"allowed_domains":["ignore.example"]}}]}`, `[{"type":"function","name":"hello","strict":false}]`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var req ChatCompletionsRequest
+			require.NoError(t, json.Unmarshal([]byte(tc.request), &req))
+			req.Model = "gpt-6.3-astra"
+			before, err := json.Marshal(req)
+			require.NoError(t, err)
+			out, err := ChatCompletionsToResponses(&req)
+			require.NoError(t, err)
+			tools, err := json.Marshal(out.Tools)
+			require.NoError(t, err)
+			require.JSONEq(t, tc.tools, string(tools))
+			require.Nil(t, out.Reasoning)
+			after, err := json.Marshal(req)
+			require.NoError(t, err)
+			require.JSONEq(t, string(before), string(after))
+		})
+	}
+}

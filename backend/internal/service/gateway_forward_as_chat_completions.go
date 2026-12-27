@@ -69,7 +69,7 @@ func (s *GatewayService) ForwardAsChatCompletions(
 	if rejectsVisibleHistoryReasoning(mappedModel) {
 		dropChatHistoryReasoning(ccReq.Messages)
 	}
-	responsesReq, err := chatCompletionsToResponses(s.cfg, &ccReq)
+	responsesReq, err := chatCompletionsForAnthropic(s.cfg, &ccReq, mappedModel)
 	if err != nil {
 		writeChatInputAudioValidationError(c, err)
 		return nil, fmt.Errorf("convert chat completions to responses: %w", err)
@@ -79,9 +79,9 @@ func (s *GatewayService) ForwardAsChatCompletions(
 		return nil, err
 	}
 	responsesReq.Model = mappedModel
-	anthropicReq, err := apicompat.ResponsesToAnthropicRequest(responsesReq)
+	anthropicReq, err := convertClaudeBridgeRequest(responsesReq, body)
 	if err != nil {
-		if isClaude55SignedThinkingModel(mappedModel) {
+		if claude.ThinkingModelID(mappedModel) != "" {
 			writeChatCompletionsError(c, http.StatusBadRequest, "invalid_request_error", err.Error())
 		}
 		return nil, fmt.Errorf("convert responses to anthropic: %w", err)
@@ -174,7 +174,6 @@ func (s *GatewayService) ForwardAsChatCompletions(
 	defer func() { _ = resp.Body.Close() }()
 
 	// Bill the final Anthropic effort after conversion and account normalization.
-	// For example, OpenAI xhigh is forwarded as output_config.effort=max.
 	reasoningEffort := NormalizeClaudeOutputEffort(gjson.GetBytes(forwardedBody, "output_config.effort").String())
 	reasoningEffort = ApplyThinkingEnabledFallback(reasoningEffort, forwardedBody, mappedModel)
 

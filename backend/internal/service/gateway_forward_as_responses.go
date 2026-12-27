@@ -61,6 +61,7 @@ func (s *GatewayService) ForwardAsResponses(
 		return nil, err
 	}
 
+	originalBody := body
 	// Legacy messages need the final upstream model to decide which history to keep.
 	ingressModel := resolveAnthropicResponsesModel(account, gjson.GetBytes(body, "model").String())
 	normalizedBody, normalized, err := normalizeOpenAIResponsesLegacyIngressForUpstream(s.cfg, body, ingressModel)
@@ -93,9 +94,9 @@ func (s *GatewayService) ForwardAsResponses(
 		return nil, err
 	}
 	responsesReq.Model = mappedModel
-	anthropicReq, err := apicompat.ResponsesToAnthropicRequest(&responsesReq)
+	anthropicReq, err := convertClaudeResponsesBridgeRequest(&responsesReq, originalBody)
 	if err != nil {
-		if isClaude55SignedThinkingModel(mappedModel) {
+		if claude.ThinkingModelID(mappedModel) != "" {
 			writeResponsesError(c, http.StatusBadRequest, "invalid_request_error", err.Error())
 		}
 		return nil, fmt.Errorf("convert responses to anthropic: %w", err)
@@ -178,7 +179,6 @@ func (s *GatewayService) ForwardAsResponses(
 	defer func() { _ = resp.Body.Close() }()
 
 	// Bill the final Anthropic effort after conversion and account normalization.
-	// For example, OpenAI xhigh is forwarded as output_config.effort=max.
 	reasoningEffort := NormalizeClaudeOutputEffort(gjson.GetBytes(forwardedBody, "output_config.effort").String())
 	reasoningEffort = ApplyThinkingEnabledFallback(reasoningEffort, forwardedBody, mappedModel)
 

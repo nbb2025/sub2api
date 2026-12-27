@@ -194,8 +194,26 @@ func chatCompletionsToResponses(req *ChatCompletionsRequest, allowAudio bool, mi
 	if len(req.Tools) > 0 || len(req.Functions) > 0 {
 		out.Tools = convertChatToolsToResponses(req.Tools, req.Functions)
 	}
-	if hasChatWebSearchOptions(req.WebSearchOptions) && !hasResponsesWebSearchTool(out.Tools) {
-		out.Tools = append(out.Tools, ResponsesTool{Type: "web_search"})
+	if hasChatWebSearchOptions(req.WebSearchOptions) {
+		var defaults WebSearchToolOptions
+		if err := json.Unmarshal(req.WebSearchOptions, &defaults); err != nil {
+			return nil, fmt.Errorf("convert web_search_options: %w", err)
+		}
+		found := false
+		for i := range out.Tools {
+			if out.Tools[i].Type == "web_search" {
+				found = true
+				out.Tools[i].WebSearchToolOptions = mergeWebSearchOptions(out.Tools[i].WebSearchToolOptions, defaults)
+			}
+		}
+		if !found {
+			out.Tools = append(out.Tools, ResponsesTool{Type: "web_search", WebSearchToolOptions: defaults})
+		}
+	}
+	for i := range out.Tools {
+		if out.Tools[i].Type == "web_search" {
+			out.Tools[i].UserLocation = chatWebSearchLocation(out.Tools[i].UserLocation)
+		}
 	}
 
 	// tool_choice: strings and Responses-shaped objects pass through; a named
@@ -672,7 +690,7 @@ func convertChatToolsToResponses(tools []ChatTool, functions []ChatFunction) []R
 		}
 		if strings.HasPrefix(toolType, "web_search") || toolType == "google_search" || toolType == "code_execution" {
 			if strings.HasPrefix(toolType, "web_search") || toolType == "google_search" {
-				out = append(out, ResponsesTool{Type: "web_search"})
+				out = append(out, ResponsesTool{Type: "web_search", WebSearchToolOptions: t.WebSearchToolOptions})
 			} else {
 				out = append(out, ResponsesTool{Type: toolType})
 			}
@@ -711,14 +729,52 @@ func hasChatWebSearchOptions(raw json.RawMessage) bool {
 	return len(trimmed) > 0 && trimmed != "null" && strings.HasPrefix(trimmed, "{")
 }
 
-func hasResponsesWebSearchTool(tools []ResponsesTool) bool {
-	for _, t := range tools {
-		toolType := strings.ToLower(strings.TrimSpace(t.Type))
-		if strings.HasPrefix(toolType, "web_search") || toolType == "google_search" {
-			return true
+// An explicit tool wins over top-level defaults. Fill only missing
+// fields without adding a second, potentially unrestricted search tool.
+func mergeWebSearchOptions(tool, defaults WebSearchToolOptions) WebSearchToolOptions {
+	if len(tool.Filters) == 0 {
+		tool.Filters = defaults.Filters
+	}
+	if len(tool.UserLocation) == 0 {
+		tool.UserLocation = defaults.UserLocation
+	}
+	if tool.SearchContextSize == "" {
+		tool.SearchContextSize = defaults.SearchContextSize
+	}
+	if tool.ExternalWebAccess == nil {
+		tool.ExternalWebAccess = defaults.ExternalWebAccess
+	}
+	if len(tool.ReturnTokenBudget) == 0 {
+		tool.ReturnTokenBudget = defaults.ReturnTokenBudget
+	}
+	return tool
+}
+
+// Chat nests city, region, country and timezone in "approximate".
+// Responses accepts them directly in user_location. Leave already flat
+// locations untouched and never promote unrelated nested keys.
+func chatWebSearchLocation(raw json.RawMessage) json.RawMessage {
+	if len(raw) == 0 {
+		return nil
+	}
+	var location struct {
+		Type        string                     `json:"type"`
+		Approximate map[string]json.RawMessage `json:"approximate"`
+	}
+	if json.Unmarshal(raw, &location) != nil || location.Type != "approximate" || location.Approximate == nil {
+		return raw
+	}
+	flat := map[string]json.RawMessage{"type": json.RawMessage(`"approximate"`)}
+	for _, k := range []string{"country", "region", "city", "timezone"} {
+		if value, ok := location.Approximate[k]; ok {
+			flat[k] = value
 		}
 	}
-	return false
+	out, err := json.Marshal(flat)
+	if err != nil {
+		return raw
+	}
+	return out
 }
 
 func defaultStrictFalse(src *bool) *bool {

@@ -103,13 +103,18 @@ func TestFableMythos52ChatAdapter(t *testing.T) {
 	}
 }
 
-func TestFableMythos52DoesNotChangeOlderModelConversion(t *testing.T) {
+func TestFableMythos52DoesNotImposeForcedToolRulesOnOlderModels(t *testing.T) {
 	for _, model := range []string{"claude-opus-4-6", "claude-sonnet-4-6", "claude-haiku-4-5"} {
-		out, err := ResponsesToAnthropicRequest(&ResponsesRequest{Model: model, Input: json.RawMessage(`"hello"`), Reasoning: &ResponsesReasoning{Effort: "xhigh"}, ToolChoice: json.RawMessage(`"required"`)})
+		req := &ResponsesRequest{Model: model, Input: json.RawMessage(`"hello"`), Reasoning: &ResponsesReasoning{Effort: "xhigh"}, ToolChoice: json.RawMessage(`"required"`)}
+		_, err := ResponsesToAnthropicRequest(req)
+		require.ErrorContains(t, err, "reasoning effort")
+		req.Reasoning.Effort = "none"
+		out, err := ResponsesToAnthropicRequest(req)
 		require.NoError(t, err)
-		require.Equal(t, "max", out.OutputConfig.Effort)
-		require.Equal(t, "enabled", out.Thinking.Type)
-		require.Positive(t, out.Thinking.BudgetTokens)
+		require.Nil(t, out.OutputConfig)
+		require.Equal(t, "disabled", out.Thinking.Type)
+		require.Zero(t, out.Thinking.BudgetTokens)
+		require.JSONEq(t, `{"type":"any"}`, string(out.ToolChoice))
 	}
 }
 

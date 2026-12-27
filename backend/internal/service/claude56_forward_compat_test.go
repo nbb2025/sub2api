@@ -24,8 +24,12 @@ func TestClaude56ForwardThinkingCompatibility(t *testing.T) {
 		shown   = `{"type":"adaptive","display":"summarized"}`
 		off     = `{"type":"disabled"}`
 		updates = `{"type":"adaptive","display":"updates"}`
-		beta    = "thinking-display-updates-2026-08-18"
+		titles  = `{"type":"adaptive","display":"titles"}`
 	)
+	betaByDisplay := map[string]string{
+		updates: "thinking-display-updates-2026-08-18",
+		titles:  "thinking-display-titles-2026-12-01",
+	}
 	for _, mode := range []string{"regular", "passthrough"} {
 		for _, tc := range []struct {
 			name, requested, target, thinking, want string
@@ -39,6 +43,8 @@ func TestClaude56ForwardThinkingCompatibility(t *testing.T) {
 			{"keep summarized", sonnet, sonnet, shown, shown},
 			{"keep omitted", opus, opus, hidden, hidden},
 			{"keep beta updates", opus, opus, updates, updates},
+			{"keep beta titles", opus, opus, titles, titles},
+			{"keep mapped beta titles", "public-model", sonnet, titles, titles},
 			{"keep unspecified", opus, opus, `{"type":"adaptive"}`, `{"type":"adaptive"}`},
 			{"mapped away from 5.6", sonnet, "claude-sonnet-4-5", off, off},
 		} {
@@ -56,7 +62,7 @@ func TestClaude56ForwardThinkingCompatibility(t *testing.T) {
 				c, _ := gin.CreateTestContext(rec)
 				c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(body))
 				c.Request.Header.Set("User-Agent", "litellm/1.99.1")
-				if tc.thinking == updates {
+				if beta := betaByDisplay[tc.thinking]; beta != "" {
 					c.Request.Header.Set("Anthropic-Beta", beta)
 				}
 				upstream := &anthropicHTTPUpstreamRecorder{resp: &http.Response{
@@ -76,7 +82,7 @@ func TestClaude56ForwardThinkingCompatibility(t *testing.T) {
 				require.Equal(t, "high", sent.Get("output_config.effort").String())
 				require.JSONEq(t, messages, sent.Get("messages").Raw)
 				require.JSONEq(t, tc.want, sent.Get("thinking").Raw)
-				if tc.thinking == updates {
+				if beta := betaByDisplay[tc.thinking]; beta != "" {
 					require.Contains(t, getHeaderRaw(upstream.lastReq.Header, "anthropic-beta"), beta)
 				}
 			})

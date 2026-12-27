@@ -7,14 +7,22 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/pkg/claude"
 )
 
-// Keep the match exact: ordinary GPT-5.5 and unrelated custom slugs have
-// different capabilities. Include the dated API snapshot and qualified IDs.
-func isGPT55ProCatalogModel(model string) bool {
-	switch canonicalizeOpenAIModelAliasSpelling(model) {
-	case "gpt-5.5-pro", "gpt-5.5-pro-2026-04-23":
-		return true
+// Match only published Pro names and snapshots. Do not infer Pro
+// capabilities from the prefix of ordinary GPTs or custom aliases.
+func gptProCatalogLevels(model string) []string {
+	return gptProLevelsByID(canonicalizeOpenAIModelAliasSpelling(model))
+}
+
+func gptProLevelsByID(id string) []string {
+	switch id {
+	case "gpt-5-pro", "gpt-5-pro-2025-10-06":
+		return []string{"high"}
+	case "gpt-5.2-pro", "gpt-5.2-pro-2025-12-11",
+		"gpt-5.4-pro", "gpt-5.4-pro-2026-03-05",
+		"gpt-5.5-pro", "gpt-5.5-pro-2026-04-23":
+		return []string{"medium", "high", "xhigh"}
 	}
-	return false
+	return nil
 }
 
 // CatalogThinkingLevels returns nil for models outside this catalog override.
@@ -24,9 +32,7 @@ func CatalogThinkingLevels(model string, group *Group) []string {
 	var levels []string
 	if id := claude.Claude56ModelID(normalizeClaudeCodeLongContextModel(model)); id != "" {
 		levels = claude.EffortLevelsForModel(id)
-	} else if isGPT55ProCatalogModel(model) {
-		levels = []string{"medium", "high", "xhigh"}
-	} else {
+	} else if levels = gptProCatalogLevels(model); levels == nil {
 		return nil
 	}
 	return filterGroupThinkingLevels(levels, normalizeClaudeCodeLongContextModel(model), group)
@@ -78,7 +84,8 @@ func catalogDefaultEffort(target string, levels []string, current string) string
 		return current
 	}
 	preferred := "medium"
-	if isGPT55ProCatalogModel(target) {
+	switch canonicalizeOpenAIModelAliasSpelling(target) {
+	case "gpt-5.5-pro", "gpt-5.5-pro-2026-04-23":
 		preferred = "high"
 	}
 	if slices.Contains(levels, preferred) {
@@ -87,14 +94,48 @@ func catalogDefaultEffort(target string, levels []string, current string) string
 	return levels[0]
 }
 
+// Codex modes are not public Responses efforts. For a bounded group,
+// Ultra uses the manifest's multi-agent effort, and Persistent is above
+// every fixed ceiling. Never advertise either as a public effort.
+func boundedGPTCodexLevels(target string, group *Group) bool {
+	return group != nil && (group.MaxReasoningEffort != "" || len(group.ReasoningEffortMappings) > 0) &&
+		isOpenAICodexReasoningGPTModel(target)
+}
+
+func filterCodexGroupLevels(levels []string, slug, multiAgentEffort string, group *Group) []string {
+	_, limited := reasoningEffortRank(group.MaxReasoningEffort)
+	return slices.DeleteFunc(levels, func(level string) bool {
+		switch level {
+		case "persistent", "disabled":
+			return limited
+		case "ultra":
+			if _, known := reasoningEffortRank(multiAgentEffort); !known {
+				return limited
+			}
+			level = multiAgentEffort
+		}
+		return len(filterGroupThinkingLevels([]string{level}, slug, group)) == 0
+	})
+}
+
 // Apply caps after synchronized metadata, which can be narrower than the
 // official model or contain an invalid level from a generic GPT template.
 func limitConfiguredThinkingLevels(d *configuredCodexModelDescriptor, target string, group *Group) {
 	allowed := CatalogThinkingLevels(target, nil)
-	if allowed == nil {
+	if allowed != nil {
+		allowed = filterGroupThinkingLevels(allowed, d.Slug, group)
+	} else if boundedGPTCodexLevels(target, group) {
+		for _, level := range d.SupportedReasoningLevels {
+			allowed = append(allowed, level.Effort)
+		}
+		var multi string
+		if d.MultiAgentReasoningEffort != nil {
+			multi = *d.MultiAgentReasoningEffort
+		}
+		allowed = filterCodexGroupLevels(allowed, d.Slug, multi, group)
+	} else {
 		return
 	}
-	allowed = filterGroupThinkingLevels(allowed, d.Slug, group)
 	d.SupportedReasoningLevels = slices.DeleteFunc(d.SupportedReasoningLevels, func(level configuredCodexReasoningLevel) bool {
 		return !slices.Contains(allowed, level.Effort)
 	})
@@ -117,10 +158,19 @@ func limitConfiguredThinkingLevels(d *configuredCodexModelDescriptor, target str
 // capabilities. Preserve extension fields and descriptions on upstream entries.
 func limitPublicThinkingLevels(entry map[string]json.RawMessage, id, target string, group *Group, codex bool) bool {
 	levels := upstreamThinkingLevels(target, entry)
-	if levels == nil {
+	if levels != nil {
+		levels = filterGroupThinkingLevels(levels, id, group)
+	} else if codex && boundedGPTCodexLevels(target, group) {
+		var declared []json.RawMessage
+		if json.Unmarshal(entry["supported_reasoning_levels"], &declared) != nil || declared == nil {
+			return false
+		}
+		var multi string
+		_ = json.Unmarshal(entry["multi_agent_reasoning_effort"], &multi)
+		levels = filterCodexGroupLevels(reasoningLevelsFromRawEntries(declared), id, multi, group)
+	} else {
 		return false
 	}
-	levels = filterGroupThinkingLevels(levels, id, group)
 	if !codex {
 		var previous []string
 		if json.Unmarshal(entry["thinking_levels"], &previous) == nil && previous != nil && slices.Equal(levels, previous) {

@@ -28,7 +28,11 @@ func TestClaude56CountTokensUsesSameThinking(t *testing.T) {
 	const hidden = `{"type":"adaptive","display":"omitted"}`
 	const invalid = `{"type":"adaptive","display":"full"}`
 	const updates = `{"type":"adaptive","display":"updates"}`
-	const beta = "thinking-display-updates-2026-08-18"
+	const titles = `{"type":"adaptive","display":"titles"}`
+	betaByDisplay := map[string]string{
+		updates: "thinking-display-updates-2026-08-18",
+		titles:  "thinking-display-titles-2026-12-01",
+	}
 	for _, passthrough := range []bool{false, true} {
 		for _, tc := range []struct {
 			thinking, want  string
@@ -39,6 +43,7 @@ func TestClaude56CountTokensUsesSameThinking(t *testing.T) {
 			{invalid, invalid, false, false},
 			{invalid, invalid, true, false},
 			{updates, updates, false, true},
+			{titles, titles, false, true},
 		} {
 			account := newAnthropicAPIKeyAccountForTest()
 			account.Extra["anthropic_passthrough"] = passthrough
@@ -49,7 +54,7 @@ func TestClaude56CountTokensUsesSameThinking(t *testing.T) {
 			rec := httptest.NewRecorder()
 			c, _ := gin.CreateTestContext(rec)
 			c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages/count_tokens", strings.NewReader(body))
-			if tc.thinking == updates {
+			if beta := betaByDisplay[tc.thinking]; beta != "" {
 				c.Request.Header.Set("Anthropic-Beta", beta)
 			}
 			upstream := &anthropicHTTPUpstreamRecorder{resp: &http.Response{
@@ -62,7 +67,7 @@ func TestClaude56CountTokensUsesSameThinking(t *testing.T) {
 			require.NotNil(t, upstream.lastReq)
 			require.Equal(t, "/v1/messages/count_tokens", upstream.lastReq.URL.Path)
 			require.JSONEq(t, tc.want, gjson.GetBytes(upstream.lastBody, "thinking").Raw)
-			if tc.thinking == updates {
+			if beta := betaByDisplay[tc.thinking]; beta != "" {
 				require.Contains(t, getHeaderRaw(upstream.lastReq.Header, "anthropic-beta"), beta)
 			}
 		}
@@ -131,7 +136,7 @@ func TestClaude56ThinkingIndependentSettings(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			svc := &GatewayService{settingService: tc.settings}
-			for _, thinking := range []string{disabled, invalid, `{"type":"adaptive","display":"updates"}`, `{"type":"adaptive"}`, `{"type":"adaptive","display":"summarized"}`, hidden} {
+			for _, thinking := range []string{disabled, invalid, `{"type":"adaptive","display":"updates"}`, `{"type":"adaptive","display":"titles"}`, `{"type":"adaptive"}`, `{"type":"adaptive","display":"summarized"}`, hidden} {
 				raw := []byte(`{"model":"claude-sonnet-5-6","thinking":` + thinking + `,"output_config":{"effort":"xhigh"}}`)
 				parsed, err := ParseGatewayRequest(NewRequestBodyRef(raw), PlatformAnthropic)
 				require.NoError(t, err)

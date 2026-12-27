@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/url"
+	"slices"
 	"strings"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/claude"
@@ -15,11 +16,60 @@ import (
 // enables Anthropic platform groups to accept OpenAI Responses API requests
 // by converting them to the native /v1/messages format before forwarding upstream.
 func ResponsesToAnthropicRequest(req *ResponsesRequest) (*AnthropicRequest, error) {
+	out, err := responsesToAnthropicRequest(req)
+	if err != nil {
+		return nil, err
+	}
+	if req.Text != nil && len(req.Text.Format) > 0 && claude.ThinkingModelID(req.Model) != "" {
+		if err := applyClaudeOutputFormat(out, req.Text.Format); err != nil {
+			return nil, err
+		}
+	}
+	return out, nil
+}
+
+// Apply the response schema after reasoning defaults have been resolved, so
+// setting output_config.effort and output_config.format never clobber each other.
+func applyClaudeOutputFormat(out *AnthropicRequest, raw json.RawMessage) error {
+	if string(bytesTrimSpace(raw)) == "null" {
+		return nil
+	}
+	format, ok := rawJSONObject(raw)
+	if !ok {
+		return fmt.Errorf("invalid Claude output format; use text or json_schema")
+	}
+	switch rawString(format["type"]) {
+	case "text":
+		return nil
+	case "json_schema":
+		schema := format["schema"]
+		if obj, ok := rawJSONObject(schema); !ok || obj == nil {
+			return fmt.Errorf("json_schema output for Claude requires a schema object")
+		}
+		// OpenAI's name and strict fields aren't part of Claude's format.
+		encoded, err := json.Marshal(struct {
+			Type   string          `json:"type"`
+			Schema json.RawMessage `json:"schema"`
+		}{"json_schema", schema})
+		if err != nil {
+			return fmt.Errorf("convert Claude output schema: %w", err)
+		}
+		if out.OutputConfig == nil {
+			out.OutputConfig = &AnthropicOutputConfig{}
+		}
+		out.OutputConfig.Format = encoded
+		return nil
+	default:
+		return fmt.Errorf("unsupported Claude output format %q; use text or json_schema with a schema object", rawString(format["type"]))
+	}
+}
+
+func responsesToAnthropicRequest(req *ResponsesRequest) (*AnthropicRequest, error) {
 	isSonnet55 := claude.IsSonnet55(req.Model)
 	isHaiku55 := claude.IsHaiku55(req.Model)
 	isFableOrMythos52 := claude.IsFable52(req.Model) || claude.IsMythos52(req.Model)
-	isAdaptiveModel := claude.PreservesThinkingSignatures(req.Model)
-	system, messages, err := convertResponsesInputToAnthropic(req.Instructions, req.Input, isAdaptiveModel, req.chatInputAudio)
+	preserveSignatures := claude.PreservesThinkingSignatures(req.Model)
+	system, messages, err := convertResponsesInputToAnthropic(req.Instructions, req.Input, preserveSignatures, req.chatInputAudio)
 	if err != nil {
 		return nil, err
 	}
@@ -66,7 +116,7 @@ func ResponsesToAnthropicRequest(req *ResponsesRequest) (*AnthropicRequest, erro
 	// Haiku 5.5 uses disabled (at high effort or below) instead.
 	// Resolve the upstream model before conversion: client aliases need not
 	// identify a Claude model.
-	if isAdaptiveModel {
+	if preserveSignatures {
 		var choice struct {
 			Type string `json:"type"`
 		}
@@ -104,20 +154,11 @@ func ResponsesToAnthropicRequest(req *ResponsesRequest) (*AnthropicRequest, erro
 		if req.Reasoning != nil && req.Reasoning.Effort != "" {
 			effort = req.Reasoning.Effort
 		}
-		if isSonnet55 && effort == "none" {
-			// OpenAI's no-reasoning request maps to Sonnet 5.5's lowest
-			// thinking mode. between_tools still preserves signed progress
-			// blocks produced during tool use.
-			out.Thinking = &AnthropicThinking{Type: "between_tools"}
-			if out.OutputConfig == nil {
-				out.OutputConfig = &AnthropicOutputConfig{}
-			}
-			out.OutputConfig.Effort = "low"
-			return out, nil
-		}
+		// between_tools still allows reasoning. Never opt a request that
+		// explicitly disabled reasoning into inter-tool thinking.
 		if isHaiku55 && effort == "none" {
 			// Haiku 5.5's lowest thinking mode is disabled (valid at high
-			// effort or below); low keeps token spend minimal like Sonnet above.
+			// effort or below); low keeps token spend minimal.
 			out.Thinking = &AnthropicThinking{Type: "disabled"}
 			if out.OutputConfig == nil {
 				out.OutputConfig = &AnthropicOutputConfig{}
@@ -135,7 +176,14 @@ func ResponsesToAnthropicRequest(req *ResponsesRequest) (*AnthropicRequest, erro
 		return out, nil
 	}
 
-	// reasoning.effort → output_config.effort + thinking
+	if id := claude.ThinkingModelID(req.Model); id != "" {
+		if err := applyClaudeReasoningEffort(req, out, id); err != nil {
+			return nil, err
+		}
+		return out, nil
+	}
+
+	// Non-Claude Messages providers retain their own legacy budget mapping.
 	if req.Reasoning != nil && req.Reasoning.Effort != "" {
 		effort := mapResponsesEffortToAnthropic(req.Reasoning.Effort)
 		out.OutputConfig = &AnthropicOutputConfig{Effort: effort}
@@ -150,6 +198,55 @@ func ResponsesToAnthropicRequest(req *ResponsesRequest) (*AnthropicRequest, erro
 	ensureMaxTokensAboveThinkingBudget(out)
 
 	return out, nil
+}
+
+// applyClaudeReasoningEffort handles Claude models predating signed history.
+// An explicit output limit includes thinking and must never be increased.
+func applyClaudeReasoningEffort(req *ResponsesRequest, out *AnthropicRequest, id string) error {
+	if req.Reasoning == nil || req.Reasoning.Effort == "" {
+		return nil
+	}
+	effort := req.Reasoning.Effort
+	levels := claude.EffortLevelsForModel(id)
+	if effort == "none" {
+		switch id {
+		case "claude-mythos-preview", "claude-mythos-5", "claude-mythos-5-1",
+			"claude-fable-5", "claude-fable-5-1":
+			return fmt.Errorf("%s does not support reasoning effort %q; use %s", req.Model, effort, strings.Join(levels, ", "))
+		}
+		out.Thinking = &AnthropicThinking{Type: "disabled"}
+		return nil
+	}
+	if len(levels) == 0 {
+		return fmt.Errorf("%s does not support reasoning effort %q; omit reasoning effort or use none", req.Model, effort)
+	}
+	if !slices.Contains(levels, effort) {
+		return fmt.Errorf("%s does not support reasoning effort %q; use %s", req.Model, effort, strings.Join(levels, ", "))
+	}
+	out.OutputConfig = &AnthropicOutputConfig{Effort: effort}
+	if effort == "low" && strings.Contains(id, "-4-") {
+		// Thinking was off by default on 4.x. Preserve that for low effort.
+		return nil
+	}
+	if id != "claude-opus-4-5" {
+		out.Thinking = &AnthropicThinking{Type: "adaptive"}
+		return nil
+	}
+	// Opus 4.5 needs a manual budget of at least 1024, strictly below
+	// max_tokens. Keep the previous default only when no cap was provided.
+	const minBudget = 1024
+	budget := defaultThinkingBudget(effort)
+	if req.MaxOutputTokens != nil {
+		if out.MaxTokens <= minBudget {
+			return fmt.Errorf("%s needs more than %d output tokens for reasoning effort %q; use low or none, or raise the output limit", req.Model, minBudget, effort)
+		}
+		if budget >= out.MaxTokens {
+			budget = max(minBudget, out.MaxTokens-thinkingBudgetMaxTokensPadding)
+		}
+	}
+	out.Thinking = &AnthropicThinking{Type: "enabled", BudgetTokens: budget}
+	ensureMaxTokensAboveThinkingBudget(out)
+	return nil
 }
 
 // thinkingBudgetMaxTokensPadding is the room left above budget_tokens when

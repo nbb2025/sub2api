@@ -44,6 +44,24 @@ func EffortLevelsForModel(model string) []string {
 	return nil
 }
 
+// ThinkingModelID identifies models for which the Claude thinking protocol is
+// known. Do not infer a protocol for third-party Messages endpoints or future
+// models from their name. Signed history support is a separate capability.
+func ThinkingModelID(model string) string {
+	id := normalizeEffortModelID(model)
+	switch id {
+	case "claude-opus-4-5", "claude-sonnet-4-5", "claude-haiku-4-5",
+		"claude-opus-4-6", "claude-sonnet-4-6", "claude-opus-4-7", "claude-opus-4-8",
+		"claude-opus-5", "claude-sonnet-5", "claude-mythos-preview",
+		"claude-fable-5", "claude-mythos-5", "claude-fable-5-1", "claude-mythos-5-1":
+		return id
+	}
+	if PreservesThinkingSignatures(id) {
+		return id
+	}
+	return ""
+}
+
 // Claude56ModelID returns the exact 5.6 catalog ID, or an empty string for other models.
 func Claude56ModelID(model string) string {
 	id := normalizeEffortModelID(model)
@@ -100,24 +118,13 @@ func normalizeEffortModelID(model string) string {
 		id = strings.TrimPrefix(id, prefix)
 	}
 	id = strings.TrimPrefix(id, "anthropic.")
+	// Strip recognized request modifiers and dated snapshots before matching
+	// exact dotted model names. Otherwise a mapped Claude request could
+	// fall through to the generic manual thinking budget.
+	for strings.HasSuffix(id, "[1m]") {
+		id = strings.TrimSuffix(id, "[1m]")
+	}
 	id = strings.TrimSuffix(id, "-thinking")
-	// OpenRouter uses dotted minor versions for some models. Normalize them
-	// before effort, thinking, and billing family lookups.
-	if id == "claude-opus-5.6" {
-		id = "claude-opus-5-6"
-	}
-	if id == "claude-opus-5.5" {
-		id = "claude-opus-5-5"
-	}
-	if id == "claude-sonnet-5.6" {
-		id = "claude-sonnet-5-6"
-	}
-	if id == "claude-sonnet-5.5" {
-		id = "claude-sonnet-5-5"
-	}
-	if id == "claude-haiku-5.5" {
-		id = "claude-haiku-5-5"
-	}
 	if mapped, ok := ModelIDReverseOverrides[id]; ok {
 		id = mapped
 	}
@@ -135,6 +142,29 @@ func normalizeEffortModelID(model string) string {
 				id = id[:len(id)-9]
 			}
 		}
+	}
+	// OpenRouter uses dotted minor versions for some models. Normalize them
+	// before effort, thinking, and billing family lookups.
+	switch id {
+	case "claude-opus-4.5", "claude-haiku-4.5", "claude-sonnet-4.5",
+		"claude-opus-4.6", "claude-sonnet-4.6", "claude-opus-4.7", "claude-opus-4.8",
+		"claude-fable-5.1", "claude-mythos-5.1", "claude-fable-5.2", "claude-mythos-5.2":
+		id = strings.Replace(id, ".", "-", 1)
+	}
+	if id == "claude-opus-5.6" {
+		id = "claude-opus-5-6"
+	}
+	if id == "claude-opus-5.5" {
+		id = "claude-opus-5-5"
+	}
+	if id == "claude-sonnet-5.6" {
+		id = "claude-sonnet-5-6"
+	}
+	if id == "claude-sonnet-5.5" {
+		id = "claude-sonnet-5-5"
+	}
+	if id == "claude-haiku-5.5" {
+		id = "claude-haiku-5-5"
 	}
 	return id
 }

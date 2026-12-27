@@ -38,7 +38,8 @@ type AnthropicRequest struct {
 
 // AnthropicOutputConfig controls output generation parameters.
 type AnthropicOutputConfig struct {
-	Effort string `json:"effort,omitempty"` // "low" | "medium" | "high" | "max"
+	Effort string          `json:"effort,omitempty"` // "low" | "medium" | "high" | "max"
+	Format json.RawMessage `json:"format,omitempty"`
 }
 
 // AnthropicThinking configures extended thinking in the Anthropic API.
@@ -122,11 +123,14 @@ type AnthropicImageSource struct {
 
 // AnthropicTool describes a tool available to the model.
 type AnthropicTool struct {
-	Type         string                 `json:"type,omitempty"` // e.g. "web_search_20250305" for server tools
-	Name         string                 `json:"name"`
-	Description  string                 `json:"description,omitempty"`
-	InputSchema  json.RawMessage        `json:"input_schema,omitempty"` // JSON Schema object
-	CacheControl *AnthropicCacheControl `json:"cache_control,omitempty"`
+	Type           string                 `json:"type,omitempty"` // e.g. "web_search_20250305" for server tools
+	Name           string                 `json:"name"`
+	Description    string                 `json:"description,omitempty"`
+	InputSchema    json.RawMessage        `json:"input_schema,omitempty"` // JSON Schema object
+	CacheControl   *AnthropicCacheControl `json:"cache_control,omitempty"`
+	AllowedDomains []string               `json:"allowed_domains,omitempty"`
+	BlockedDomains []string               `json:"blocked_domains,omitempty"`
+	UserLocation   json.RawMessage        `json:"user_location,omitempty"`
 	// DeferLoading marks a tool Claude Code reveals through ToolSearch.
 	DeferLoading bool `json:"defer_loading,omitempty"`
 }
@@ -458,6 +462,17 @@ type ResponsesContentPart struct {
 	FileID   string `json:"file_id,omitempty"`
 }
 
+// WebSearchToolOptions is shared by Responses web_search and clients
+// that supply Responses-shaped search tools alongside Chat messages.
+// Preserve explicit false, empty domain lists and omitted fields.
+type WebSearchToolOptions struct {
+	Filters           json.RawMessage `json:"filters,omitempty"`
+	UserLocation      json.RawMessage `json:"user_location,omitempty"`
+	SearchContextSize string          `json:"search_context_size,omitempty"`
+	ExternalWebAccess *bool           `json:"external_web_access,omitempty"`
+	ReturnTokenBudget json.RawMessage `json:"return_token_budget,omitempty"`
+}
+
 // ResponsesTool describes a tool in the Responses API.
 type ResponsesTool struct {
 	Type        string          `json:"type"` // "function" | "custom" | "web_search" | "x_search" | "local_shell" etc.
@@ -471,6 +486,9 @@ type ResponsesTool struct {
 	// type=namespace 的子工具列表（tools 与 children 二选一，语义相同）。
 	Tools    []ResponsesTool `json:"tools,omitempty"`
 	Children []ResponsesTool `json:"children,omitempty"`
+
+	// type=web_search
+	WebSearchToolOptions
 
 	// type=x_search
 	AllowedXHandles          []string `json:"allowed_x_handles,omitempty"`
@@ -898,6 +916,9 @@ type ChatFile struct {
 type ChatTool struct {
 	Type     string        `json:"type"` // "function" | "web_search" | "code_execution" | "x_search"
 	Function *ChatFunction `json:"function,omitempty"`
+
+	// type=web_search
+	WebSearchToolOptions
 
 	// type=x_search
 	AllowedXHandles          []string `json:"allowed_x_handles,omitempty"`

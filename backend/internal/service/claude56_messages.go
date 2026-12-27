@@ -42,10 +42,16 @@ func (s *SettingService) normalizeClaude56Thinking(ctx context.Context, parsed *
 	mode := thinking.Get("type").String()
 	if mode == "adaptive" {
 		display := thinking.Get("display")
-		// The provider checks the beta header for updates. Do not fabricate it
+		// The provider checks the beta headers for updates and titles. Do not fabricate it
 		// or replace a supported display mode with a hidden summary.
-		if !display.Exists() || (display.Type == gjson.String && (display.Str == "summarized" || display.Str == "omitted" || display.Str == "updates")) {
+		if !display.Exists() {
 			return nil
+		}
+		if display.Type == gjson.String {
+			switch display.Str {
+			case "summarized", "omitted", "updates", "titles":
+				return nil
+			}
 		}
 	} else if mode != "disabled" {
 		return nil

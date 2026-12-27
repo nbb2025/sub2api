@@ -601,3 +601,39 @@ func TestChatInputAudioGrokReachableMaskingReturns400(t *testing.T) {
 		}
 	}
 }
+
+func TestChatAudioOutputHonorsNativeProtocol(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	for _, native := range []bool{false, true} {
+		for _, fields := range []string{
+			`"modalities":["text","audio"],"audio":{"voice":"alloy","format":"wav"}`,
+			`"modalities":["audio"]`,
+			`"audio":{"voice":"alloy","format":"pcm16"}`,
+		} {
+			body := []byte(`{"model":"gpt-audio","messages":[{"role":"user","content":"hi"}],` + fields + `}`)
+			c, rec := newAntigravityCompatContext(http.MethodPost, "/v1/chat/completions", body)
+			up := &httpUpstreamRecorder{resp: &http.Response{
+				StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"application/json"}},
+				Body: io.NopCloser(strings.NewReader(`{"id":"chatcmpl_a","choices":[{"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}`)),
+			}}
+			svc := &OpenAIGatewayService{cfg: rawChatCompletionsTestConfig(), httpUpstream: up}
+			account := rawChatCompletionsTestAccount()
+			account.Extra = map[string]any{"openai_responses_supported": !native}
+			_, err := svc.ForwardAsChatCompletions(t.Context(), c, account, body, "", "")
+			if !native {
+				require.ErrorContains(t, err, "audio output")
+				require.Equal(t, http.StatusBadRequest, rec.Code)
+				require.Empty(t, up.lastBody)
+				continue
+			}
+			require.NoError(t, err)
+			require.Equal(t, http.StatusOK, rec.Code)
+			for _, path := range []string{"modalities", "audio.voice", "audio.format"} {
+				require.Equal(t, gjson.GetBytes(body, path).Raw, gjson.GetBytes(up.lastBody, path).Raw)
+			}
+		}
+	}
+	for _, body := range []string{`{"modalities":["text"],"audio":null}`, `{"input":"audio"}`, `{"messages":[{"audio":{"id":"history"}}]}`} {
+		require.False(t, chatRequestsAudioOutput([]byte(body)))
+	}
+}

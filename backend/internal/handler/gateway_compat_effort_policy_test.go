@@ -239,18 +239,20 @@ func (u *compatEffortPolicyUpstream) DoWithTLS(req *http.Request, _ string, _ in
 
 func TestGatewayCompatibilityHandlersReasoningEffortPolicy(t *testing.T) {
 	gin.SetMode(gin.TestMode)
-	const model = "claude-sonnet-4.5"
+	// Exercise group policy with a model that accepts output_config.effort.
+	const model = "claude-sonnet-4.6"
 	for _, endpoint := range []string{"chat/completions", "responses"} {
 		for _, platform := range []string{service.PlatformAnthropic, service.PlatformComposite} {
 			for _, stream := range []bool{false, true} {
 				for _, tc := range []struct {
-					name      string
-					effort    string
-					ceiling   string
-					overLimit string
-					mappings  []service.ReasoningEffortMapping
-					want      string
-					denied    bool
+					name        string
+					effort      string
+					ceiling     string
+					overLimit   string
+					mappings    []service.ReasoningEffortMapping
+					want        string
+					denied      bool
+					unsupported string
 				}{
 					{name: "ceiling", effort: "high", ceiling: "medium", want: "medium"},
 					{name: "mapping", effort: "high", mappings: []service.ReasoningEffortMapping{{From: "high", To: "low"}}, want: "low"},
@@ -262,6 +264,8 @@ func TestGatewayCompatibilityHandlersReasoningEffortPolicy(t *testing.T) {
 					{name: "within ceiling", effort: "low", ceiling: "medium", want: "low"},
 					{name: "no policy", effort: "high", want: "high"},
 					{name: "omitted", ceiling: "medium"},
+					{name: "no effort support with ceiling", effort: "high", ceiling: "medium", unsupported: "claude-sonnet-4.5"},
+					{name: "no effort support with mapping", effort: "high", mappings: []service.ReasoningEffortMapping{{From: "high", To: "low"}}, unsupported: "claude-haiku-4-5"},
 				} {
 					t.Run(fmt.Sprintf("%s/%s/stream=%t/%s", endpoint, platform, stream, tc.name), func(t *testing.T) {
 						cfg := &config.Config{}
@@ -294,6 +298,9 @@ func TestGatewayCompatibilityHandlersReasoningEffortPolicy(t *testing.T) {
 						}
 
 						request := map[string]any{"model": model, "stream": stream}
+						if tc.unsupported != "" {
+							request["model"] = tc.unsupported
+						}
 						if endpoint == "chat/completions" {
 							request["messages"] = []map[string]string{{"role": "user", "content": "hello"}}
 							if tc.effort != "" {
@@ -333,6 +340,14 @@ func TestGatewayCompatibilityHandlersReasoningEffortPolicy(t *testing.T) {
 							require.Equal(t, "permission_error", gjson.Get(recorder.Body.String(), errorField).String())
 							require.Empty(t, upstream.bodies)
 							require.Zero(t, cache.snapshotCalls.Load(), "local policy denial precedes account selection")
+							require.Empty(t, usageRepo.created)
+							require.Empty(t, billingRepo.commands)
+							return
+						}
+						if tc.unsupported != "" {
+							require.Equal(t, http.StatusBadRequest, recorder.Code, recorder.Body.String())
+							require.Contains(t, gjson.Get(recorder.Body.String(), "error.message").String(), "does not support reasoning effort")
+							require.Empty(t, upstream.bodies)
 							require.Empty(t, usageRepo.created)
 							require.Empty(t, billingRepo.commands)
 							return

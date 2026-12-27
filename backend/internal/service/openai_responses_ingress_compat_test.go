@@ -92,3 +92,41 @@ func TestNormalizeOpenAIResponsesLegacyIngressPreservesUnknownPromptShapeWhileDr
 	require.False(t, gjson.GetBytes(normalized, "input").Exists())
 	require.False(t, gjson.GetBytes(normalized, "commands").Exists())
 }
+
+func TestLegacyMessagesFormatSearchAndNativeLimit(t *testing.T) {
+	for _, tc := range []struct {
+		name, tools string
+		index       int
+		count       int64
+	}{
+		{"add", `[]`, 0, 1},
+		{"preserve", `[{"type":"file_search","vector_store_ids":["abc"]}]`, 1, 2},
+		{"merge", `[{"type":"web_search","filters":{"allowed_domains":["example.com"]},"external_web_access":false}]`, 0, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			body := []byte(`{"model":"alias","messages":[{"role":"user","content":"query"}],"max_output_tokens":7,"max_completion_tokens":9590,"response_format":{"type":"json_schema","json_schema":{"name":"ok","schema":{"type":"object","properties":{}}}},"text":{"verbosity":"low"},"web_search_options":{"user_location":{"type":"approximate","approximate":{"country":"US"}},"search_context_size":"low"},"tools":` + tc.tools + `}`)
+			b, changed, err := normalizeOpenAIResponsesLegacyIngress(body)
+			require.NoError(t, err)
+			require.True(t, changed)
+			x := gjson.ParseBytes(b)
+			require.Equal(t, int64(7), x.Get("max_output_tokens").Int())
+			require.Equal(t, "json_schema", x.Get("text.format.type").String())
+			require.Equal(t, "object", x.Get("text.format.schema.type").String())
+			require.Equal(t, "low", x.Get("text.verbosity").String())
+			require.False(t, x.Get("web_search_options").Exists())
+			require.False(t, x.Get("response_format").Exists())
+			require.Equal(t, tc.count, x.Get("tools.#").Int())
+			tool := x.Get("tools").Array()[tc.index]
+			require.Equal(t, "web_search", tool.Get("type").String())
+			require.Equal(t, "low", tool.Get("search_context_size").String())
+			require.Equal(t, "US", tool.Get("user_location.country").String())
+			if tc.name == "preserve" {
+				require.Equal(t, "abc", x.Get("tools.0.vector_store_ids.0").String())
+			}
+			if tc.name == "merge" {
+				require.Equal(t, "example.com", tool.Get("filters.allowed_domains.0").String())
+				require.Equal(t, gjson.False, tool.Get("external_web_access").Type)
+			}
+		})
+	}
+}
