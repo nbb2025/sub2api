@@ -46,7 +46,13 @@ func ProvidePricingService(cfg *config.Config, remoteClient PricingRemoteClient)
 
 // ProvideUpdateService creates UpdateService with BuildInfo
 func ProvideUpdateService(cache UpdateCache, githubClient GitHubReleaseClient, buildInfo BuildInfo) *UpdateService {
-	return NewUpdateService(cache, githubClient, buildInfo.Version, buildInfo.BuildType)
+	svc := NewUpdateService(cache, githubClient, buildInfo.Version, buildInfo.BuildType)
+	// This fork ships releases as images. A missing or malformed version
+	// stamp must never allow replacing the binary with the upstream build.
+	if buildInfo.BuildType == "release" {
+		svc.manualUpdateURL = forkContainerPackageURL
+	}
+	return svc
 }
 
 // ProvideEmailQueueService creates EmailQueueService with default worker count

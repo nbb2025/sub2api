@@ -4,7 +4,7 @@ import { useI18n } from 'vue-i18n'
 import { apiClient } from '@/api/client'
 
 type Campaign = { id:number; plaza_enabled?:boolean; enabled:boolean; rules:{title?:string; size:number;currency:string;end:string} }
-type Member = { out_trade_no?:string; user_id:number; email:string; order_id:number; state:string; status:string; paid_at?:string; credited:number; pending:number; makeup?:number; makeup_at?:string }
+type Member = { out_trade_no?:string; user_id:number; email:string; order_id:number; state:string; status:string; paid_at?:string; credited:number; pending:number; makeup?:number; makeup_at?:string; makeup_conflict?:boolean }
 type Team = {
   campaign:Campaign; server_now?:string;
   id:string; host_id:number; host_email:string; revision:number; listing:'public'|'private'|'hidden'
@@ -24,6 +24,7 @@ const tabs=computed(()=>({
 const visibility=computed(()=>({public:l('公开','Public'),private:l('仅邀请','Private'),hidden:l('已强制下架','Hidden by admin')}))
 const time=(v?:string)=>v?new Date(v).toLocaleString(): '—'
 const makeup=(row:Team)=>row.members?.reduce((sum,m)=>sum+(m.makeup??0),0)??0
+const hasConflict=(row:Team)=>row.members?.some(m=>m.makeup_conflict)
 const money=(v:number)=>'$'+(v/100).toFixed(2)
 const local=(v?:string)=>v?new Date(Date.parse(v)-new Date(v).getTimezoneOffset()*60000).toISOString().slice(0,19):''
 const teamsPath=(id:number)=>'/admin/payment/campaigns/'+id+'/teams'
@@ -160,6 +161,7 @@ onMounted(()=>void load())
         <span v-if="row.state==='open'">{{ visibility[row.listing] }} {{ row.listing==='public'&&(!row.campaign.plaza_enabled || !row.campaign.enabled)?l('（广场已关）','(plaza off)'):'' }}</span>
         <span v-if="row.state==='won' && row.sprint_until">{{ row.sprint_won?l('限时翻倍成功','Double earned'):l('未赶上翻倍','Outside double window') }}</span>
         <span v-if="makeup(row)" class="font-medium text-emerald-600">{{ l('已补发','Manual credit') }} +{{ money(makeup(row)) }}</span>
+        <span v-if="hasConflict(row)" class="font-medium text-amber-600">{{ l('补发归属待核对','Review manual credits') }}</span>
         <button class="btn btn-secondary ml-auto" :disabled="saving||loading" @click="edit(row)">{{ editing===row.id?l('收起','Collapse'):l('详情 / 编辑','View / Edit') }}</button>
       </div>
       <p v-if="row.state==='settling'" class="mt-2 text-sm text-amber-600">{{ l('已收到付款，等待入账或退款结果。结算前不能改期、提前结束或发放赠金。','Payment received. Awaiting balance credits or refund decisions. Deadline changes and early closure are locked.') }}</p>
@@ -176,13 +178,14 @@ onMounted(()=>void load())
       <p class="select-all break-words font-mono text-xs text-gray-500">{{ row.id }}</p>
       <div v-if="editing===row.id" class="mt-3 space-y-3 border-t pt-3 dark:border-dark-600">
         <p>{{ l('系统赠金','Campaign bonuses') }} · {{ l('已到账','Credited') }} {{ money(row.credited) }} · {{ l('待发','Pending') }} {{ money(row.pending) }}</p>
-        <p v-if="makeup(row)" class="font-semibold text-emerald-600">{{ l('人工补发','Manual credit') }} {{ money(makeup(row)) }} · {{ l('实际赠金合计','Total credited bonuses') }} {{ money(row.credited+makeup(row)) }}</p>
+        <p v-if="makeup(row)" class="font-semibold text-emerald-600">{{ l('人工补发','Manual credit') }} {{ money(makeup(row)) }} · {{ hasConflict(row) ? l('已核实赠金合计','Verified bonuses') : l('实际赠金合计','Total credited bonuses') }} {{ money(row.credited+makeup(row)) }}</p>
         <div v-for="m in row.members" :key="m.order_id" class="rounded-lg bg-gray-50 p-2 dark:bg-dark-900">
           <p class="break-all">#{{ m.user_id }} {{ m.email }} · PAY-{{ m.order_id }} · {{ m.status }}</p>
           <p v-if="m.out_trade_no" class="break-all text-xs">{{ l('商户订单号','Merchant order') }} {{ m.out_trade_no }}</p>
           <p class="text-xs">{{ l('付款时间','Payment') }} {{ time(m.paid_at) }} · {{ l('赠金','Bonus') }} {{ money(m.credited) }}
             <span v-if="m.pending"> · {{ l('待发','Pending') }} {{ money(m.pending) }}</span>
             <span v-if="m.makeup" class="text-emerald-600"> · {{ l('人工补发','Manual credit') }} +{{ money(m.makeup) }} {{ time(m.makeup_at) }} · {{ l('合计到账','Total credited') }} {{ money(m.credited+m.makeup) }}</span>
+            <span v-if="m.makeup_conflict" class="block text-amber-600">{{ l('同一笔补发关联了多个订单，未计入合计。请先核对余额记录，避免重复补发。','One credit matches multiple orders and is excluded from totals. Check balance history before issuing any further credit.') }}</span>
           </p>
         </div>
         <details v-if="row.released?.length" class="text-xs text-gray-500">

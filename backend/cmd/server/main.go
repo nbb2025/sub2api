@@ -5,6 +5,7 @@ package main
 import (
 	"context"
 	_ "embed"
+	"encoding/hex"
 	"errors"
 	"flag"
 	"fmt"
@@ -41,16 +42,25 @@ var (
 )
 
 func init() {
-	// 如果 Version 已通过 ldflags 注入（例如 -X main.Version=...），则不要覆盖。
-	if strings.TrimSpace(Version) != "" {
-		return
-	}
+	Version = resolveBuildVersion(Version, embeddedVersion, Commit, BuildType)
+}
 
-	// 默认从 embedded VERSION 文件读取版本号（编译期打包进二进制）。
-	Version = strings.TrimSpace(embeddedVersion)
-	if Version == "" {
-		Version = "0.0.0-dev"
+// Keep manual release builds consistent with publish-image.yml even when
+// ldflags only supply the base version. Never invent an unknown revision.
+func resolveBuildVersion(version, embedded, commit, buildType string) string {
+	base := strings.TrimSpace(embedded)
+	if strings.TrimSpace(version) == "" {
+		version = base
 	}
+	if version == "" {
+		return "0.0.0-dev"
+	}
+	if buildType == "release" && version == base && len(commit) >= 12 && len(commit) <= 64 {
+		if _, err := hex.DecodeString(commit); err == nil {
+			return version + "-nbb." + strings.ToLower(commit[:12])
+		}
+	}
+	return version
 }
 
 func main() {

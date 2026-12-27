@@ -34,7 +34,7 @@ func (s *adminServiceImpl) listRewardHistory(ctx context.Context, userID int64, 
 	if err != nil {
 		return nil, 0, err
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 	for rows.Next() {
 		var order, cents int64
 		var slot int

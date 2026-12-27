@@ -113,13 +113,16 @@ jobs:
       - name: Smoke-test the published digest on its native CPU
         env:
           DIGEST: ${{ steps.build.outputs.digest }}
+          EXPECTED_VERSION: ${{ needs.prepare.outputs.version }}
         shell: bash
         run: |
           set -euo pipefail
           ref="$IMAGE@$DIGEST"
           docker pull "$ref"
           docker run --rm "$ref" --version 2>&1 | tee "$RUNNER_TEMP/image-version.txt"
-          grep -F "$GITHUB_SHA" "$RUNNER_TEMP/image-version.txt"
+          [[ "$EXPECTED_VERSION" == *"-nbb.${GITHUB_SHA:0:12}" ]]
+          grep -F "Sub2API $EXPECTED_VERSION (commit: $GITHUB_SHA," "$RUNNER_TEMP/image-version.txt"
+          test "$(docker image inspect "$ref" --format '{{index .Config.Labels "org.opencontainers.image.version"}}')" = "$EXPECTED_VERSION"
           docker run --rm --entrypoint /usr/local/bin/pg_dump "$ref" --version
           docker run --rm --entrypoint /usr/local/bin/psql "$ref" --version
           test "$(docker image inspect "$ref" --format '{{index .Config.Labels "org.opencontainers.image.revision"}}')" = "$GITHUB_SHA"

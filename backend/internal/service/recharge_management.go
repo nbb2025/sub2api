@@ -159,7 +159,7 @@ func (s *PaymentService) SetCampaignPlaza(ctx context.Context, id, actor int64, 
 	if err != nil {
 		return err
 	}
-	defer tx.Rollback()
+	defer func() { _ = tx.Rollback() }()
 	c := tx.Client()
 	r, _, err := lockedCampaign(ctx, c, id)
 	if err != nil {
@@ -199,7 +199,7 @@ func (s *PaymentService) EditRechargeTeam(ctx context.Context, cid, actor int64,
 	if err != nil {
 		return err
 	}
-	defer tx.Rollback()
+	defer func() { _ = tx.Rollback() }()
 	c := tx.Client()
 	r, enabled, err := lockedCampaign(ctx, c, cid)
 	if err != nil {
@@ -235,7 +235,8 @@ func (s *PaymentService) EditRechargeTeam(ctx context.Context, cid, actor int64,
 	action := "edit"
 	if p.Listing != nil {
 		v := *p.Listing
-		if (v != "private" && v != "public" && !(admin && v == "hidden")) || (!admin && listing == "hidden") {
+		validListing := v == "private" || v == "public" || (admin && v == "hidden")
+		if !validListing || (!admin && listing == "hidden") {
 			return campaignConflict("该团暂不能更改展示状态")
 		}
 		if v == "public" {

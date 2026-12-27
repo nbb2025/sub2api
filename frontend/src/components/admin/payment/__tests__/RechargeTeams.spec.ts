@@ -9,11 +9,11 @@ enableAutoUnmount(afterEach)
 beforeEach(() => { vi.clearAllMocks(); vi.spyOn(window, 'confirm').mockReturnValue(true) })
 afterEach(() => vi.restoreAllMocks())
 const endpoint = '/admin/payment/campaigns/3/teams'
-async function panel(state = 'open', reserved = 0, all = false) {
+async function panel(state = 'open', reserved = 0, all = false, conflict = false) {
   const campaign = { id: 3, enabled: true, plaza_enabled: true, rules: { title:'双旦 QA', size: 3, currency: 'CNY', end: '2099-03-03T12:00:00Z' } }
   const row = { campaign, id: 'team-3', state, paid: 1, reserved, revision: 7, note: '', listing: 'private',
     price: { pay: 18000, credit: 18000, extra: 2000 }, credited: 2000, pending: 0, members: [
-      { order_id: 4073, user_id: 10, status: 'COMPLETED', credited: 2000, makeup: 2000 }
+      { order_id: 4073, user_id: 10, status: 'COMPLETED', credited: 2000, ...(conflict ? { makeup_conflict: true } : { makeup: 2000 }) }
     ], expires: '2099-03-02T00:00:00Z', sprint_until: '2099-03-01T00:00:00Z' }
   api.get.mockResolvedValue({ data: { total: 1, items: [row] } })
   const wrapper = mount(RechargeTeams, { props: all ? {} : { campaign } })
@@ -23,6 +23,14 @@ async function panel(state = 'open', reserved = 0, all = false) {
   return { wrapper, button }
 }
 describe('group management', () => {
+  it('flags conflicting credits for review without projecting another payment', async () => {
+    const { wrapper } = await panel('won', 0, true, true)
+    expect(wrapper.text()).toContain('补发归属待核对')
+    expect(wrapper.text()).toContain('未计入合计')
+    expect(wrapper.text()).not.toContain('实际赠金合计')
+    expect(wrapper.text()).not.toContain('人工补发 +')
+    expect(api.put).not.toHaveBeenCalled()
+  })
   it('extends a single window from its existing deadline and submits its revision', async () => {
     const { wrapper, button } = await panel()
     expect(wrapper.text()).toContain('PAY-4073')

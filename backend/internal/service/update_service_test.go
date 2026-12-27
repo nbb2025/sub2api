@@ -110,6 +110,33 @@ func TestUpdateServiceForkContainerUsesManualUpdates(t *testing.T) {
 	require.ErrorIs(t, fork.Rollback(), ErrContainerUpdateRequired)
 }
 
+func TestProvideUpdateServiceProtectsUnstampedForkReleases(t *testing.T) {
+	ctx := t.Context()
+	cache := &updateServiceCacheStub{}
+	client := &updateServiceGitHubClientStub{release: &GitHubRelease{TagName: "v0.2.33"}}
+	source := ProvideUpdateService(cache, client, BuildInfo{Version: "0.2.32", BuildType: "source"})
+	official, err := source.CheckUpdate(ctx, false)
+	require.NoError(t, err)
+	require.True(t, official.HasUpdate)
+	require.NotEmpty(t, cache.data)
+	for _, version := range []string{"0.2.32", "0.2.32-nbb.unknown", "0.2.32-nbb.0123456789ab"} {
+		svc := ProvideUpdateService(cache, nil, BuildInfo{Version: version, BuildType: "release"})
+		for _, force := range []bool{false, true} {
+			info, err := svc.CheckUpdate(ctx, force)
+			require.NoError(t, err)
+			require.False(t, info.HasUpdate)
+			require.Equal(t, version, info.CurrentVersion)
+			require.Equal(t, forkContainerPackageURL, info.ManualUpdateURL)
+		}
+		versions, err := svc.ListRollbackVersions(ctx)
+		require.NoError(t, err)
+		require.Empty(t, versions)
+		require.ErrorIs(t, svc.PerformUpdate(ctx), ErrContainerUpdateRequired)
+		require.ErrorIs(t, svc.RollbackToVersion(ctx, "0.2.31"), ErrContainerUpdateRequired)
+		require.ErrorIs(t, svc.Rollback(), ErrContainerUpdateRequired)
+	}
+}
+
 func newRollbackTestService(current string, releases []*GitHubRelease) *UpdateService {
 	return NewUpdateService(
 		&updateServiceCacheStub{},

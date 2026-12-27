@@ -124,7 +124,7 @@ func TestRechargeManagementPostgres(t *testing.T) {
 	join := func(n, uid int64, action string) error {
 		tx, err := c.Tx(ctx)
 		require.NoError(t, err)
-		defer tx.Rollback()
+		defer func() { _ = tx.Rollback() }()
 		_, err = tx.Client().ExecContext(ctx, "INSERT INTO payment_orders(id,user_id,amount,pay_amount,expires_at) VALUES($1,$2,18,90,now()+interval '1 hour')", n, uid)
 		require.NoError(t, err)
 		pick := &RechargeSelection{Campaign: 1, Action: action, Code: id, Price: r.quote(.2)}
@@ -261,4 +261,67 @@ func TestRechargeManagementPostgres(t *testing.T) {
 	rewards, err = json.Marshal(other.Rewards)
 	require.NoError(t, err)
 	require.NotContains(t, string(rewards), "makeup")
+
+	t.Run("team survives a full page of newer draws", func(t *testing.T) {
+		run(`INSERT INTO payment_orders(id,user_id,amount,pay_amount,expires_at,status,paid_at)
+ VALUES(91,1,18,90,now()+interval '1h','COMPLETED',now());
+ INSERT INTO recharge_entries(order_id,campaign_id,user_id,state,hold_until,draws)
+ VALUES(91,2,1,'counted',now()+interval '1h',100);
+ INSERT INTO recharge_rewards(order_id,slot,cents,credited_at,created_at)
+ SELECT 91,slot,50,now(),now()+interval '1 second' FROM generate_series(1,100) AS slot`)
+		defer run("DELETE FROM recharge_rewards WHERE order_id=91; DELETE FROM recharge_entries WHERE order_id=91; DELETE FROM payment_orders WHERE id=91")
+		o, err := svc.RechargeOverview(ctx, 1)
+		require.NoError(t, err)
+		require.Len(t, o.Rewards, 100)
+		require.Len(t, o.Mine, 1)
+		require.Equal(t, id, o.Mine[0].DisplayID)
+		require.EqualValues(t, 2000, o.Mine[0].Makeup)
+		for _, draw := range o.Rewards {
+			require.NotContains(t, string(draw), "makeup")
+		}
+	})
+
+	t.Run("ambiguous adjustment is excluded across pages and searches", func(t *testing.T) {
+		run(`INSERT INTO payment_orders(id,user_id,amount,pay_amount,expires_at,status,paid_at)
+ VALUES(92,1,18,90,now()+interval '1h','COMPLETED',now());
+ INSERT INTO recharge_teams(code,display_id,campaign_id,host_user_id,price,state,expires_at)
+ VALUES('audit2','fb3613af-f98d-46be-8329-8b119481de31',2,1,'{}','won',now());
+ INSERT INTO recharge_entries(order_id,campaign_id,user_id,team_code,state,hold_until)
+ VALUES(92,2,1,'audit2','counted',now()+interval '1h');
+ INSERT INTO recharge_rewards(order_id,slot,cents,credited_at) VALUES(92,0,2000,now());
+ INSERT INTO payment_audit_logs(order_id,action,detail)
+ VALUES('92','TEAM_SPRINT_MAKEUP','{"team":"fb3613af-f98d-46be-8329-8b119481de31","bonus_cents":2000,"adjustment_id":81}')`)
+		for _, filter := range []struct {
+			campaign int64
+			q        string
+			count    int
+		}{{0, "", 2}, {1, "", 1}, {0, "PAY-1", 1}, {0, "PAY-92", 1}} {
+			p, err := svc.AdminTeams(ctx, filter.campaign, "won", filter.q, "", 1)
+			require.NoError(t, err)
+			require.Len(t, p.Items, filter.count)
+			for _, g := range p.Items {
+				require.Contains(t, string(g), `"makeup_conflict":true`)
+				require.NotContains(t, string(g), `"makeup":`)
+				require.NotContains(t, string(g), "adjustment_id")
+			}
+		}
+		o, err := svc.RechargeOverview(ctx, 1)
+		require.NoError(t, err)
+		require.Len(t, o.Mine, 2)
+		for _, g := range o.Mine {
+			require.Zero(t, g.Makeup)
+		}
+		raw, err := json.Marshal(o)
+		require.NoError(t, err)
+		require.NotContains(t, string(raw), "makeup")
+		// A different eligible adjustment for the same amount is legitimate.
+		run(`INSERT INTO redeem_codes VALUES(85,20,'admin_balance',1,'used',now());
+ UPDATE payment_audit_logs SET detail=replace(detail,'"adjustment_id":81','"adjustment_id":85') WHERE order_id='92'`)
+		o, err = svc.RechargeOverview(ctx, 1)
+		require.NoError(t, err)
+		require.Len(t, o.Mine, 2)
+		for _, g := range o.Mine {
+			require.EqualValues(t, 2000, g.Makeup)
+		}
+	})
 }
