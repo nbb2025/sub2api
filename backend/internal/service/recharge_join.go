@@ -12,11 +12,21 @@ import (
 	"github.com/google/uuid"
 )
 
+func (p *RechargeSelection) validTeamTarget() bool {
+	switch p.Action {
+	case "open":
+		return p.Code == ""
+	case "join":
+		return p.Code != "" && len(p.Code) <= 64
+	case "plaza":
+		return len(p.Code) == 36 && uuid.Validate(p.Code) == nil
+	}
+	return false
+}
 func (p *RechargeSelection) validate(req CreateOrderRequest) error {
 	if req.OrderType != payment.OrderTypeBalance || p.Campaign <= 0 || p.Price.Pay <= 0 || p.Price.Credit <= 0 || p.Price.Extra <= 0 ||
 		p.Price.Pay > 100000000 || req.Amount != float64(p.Price.Pay)/100 ||
-		(p.Action != "open" && p.Action != "join") ||
-		(p.Action == "join") != (p.Code != "") || len(p.Code) > 64 {
+		!p.validTeamTarget() {
 		return infraerrors.BadRequest("INVALID_TEAM", "拼团订单参数无效，请重新选择活动")
 	}
 	return nil
@@ -41,7 +51,7 @@ func bindRecharge(ctx context.Context, c *dbent.Client, o *dbent.PaymentOrder, r
 		}
 		return reserveCard(ctx, c, o, req.campaignCurrency, rechargeCents(principal), multiplier)
 	}
-	if (pick.Action != "open" && pick.Action != "join") || (pick.Action == "join") != (pick.Code != "") {
+	if !pick.validTeamTarget() {
 		return campaignConflict("请使用邀请链接参团")
 	}
 	if pick.Action == "open" && !rechargeLinks().configured() {
@@ -105,7 +115,18 @@ func bindRecharge(ctx context.Context, c *dbent.Client, o *dbent.PaymentOrder, r
 			return err
 		}
 	} else {
-		resolved, resolveErr := resolveRechargeInvite(ctx, c, code)
+		var resolved string
+		var resolveErr error
+		if pick.Action == "plaza" {
+			// This check shares the campaign lock with visibility changes and seat allocation.
+			resolveErr = campaignRow(ctx, c, `SELECT t.code FROM recharge_teams t JOIN recharge_campaigns c ON c.id=t.campaign_id
+     WHERE t.display_id=$1 AND c.id=$2 AND t.host_user_id<>$3 AND `+plazaOpen, []any{code, pick.Campaign, o.UserID}, &resolved)
+			if errors.Is(resolveErr, sql.ErrNoRows) {
+				return campaignConflict("该团已下架或不可加入，请刷新拼团广场")
+			}
+		} else {
+			resolved, resolveErr = resolveRechargeInvite(ctx, c, code)
+		}
 		if resolveErr != nil {
 			return resolveErr
 		}

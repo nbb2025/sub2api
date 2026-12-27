@@ -1,7 +1,10 @@
 package admin
 
 import (
+	"strconv"
+
 	"github.com/Wei-Shaw/sub2api/internal/pkg/response"
+	"github.com/Wei-Shaw/sub2api/internal/server/middleware"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/gin-gonic/gin"
 )
@@ -46,4 +49,63 @@ func (h *PaymentHandler) SetCampaignEnabled(c *gin.Context) {
 		return
 	}
 	response.Success(c, gin.H{"enabled": *body.Enabled})
+}
+
+func (h *PaymentHandler) AdminTeams(c *gin.Context) {
+	id, ok := parseIDParam(c, "id")
+	if !ok {
+		return
+	}
+	page, _ := strconv.Atoi(c.DefaultQuery("page", "1"))
+	c.Header("Cache-Control", "private, no-store")
+	data, err := h.paymentService.AdminTeams(c.Request.Context(), id, c.Query("state"), c.Query("q"), page)
+	if err != nil {
+		response.ErrorFrom(c, err)
+		return
+	}
+	response.Success(c, data)
+}
+func (h *PaymentHandler) EditTeam(c *gin.Context) {
+	actor, ok := middleware.GetAuthSubjectFromContext(c)
+	if !ok {
+		response.Unauthorized(c, "请重新登录")
+		return
+	}
+	id, ok := parseIDParam(c, "id")
+	if !ok {
+		return
+	}
+	var req service.TeamEdit
+	if c.ShouldBindJSON(&req) != nil {
+		response.BadRequest(c, "请检查拼团设置")
+		return
+	}
+	if err := h.paymentService.EditRechargeTeam(c.Request.Context(), id, actor.UserID, c.Param("team"), true, req); err != nil {
+		response.ErrorFrom(c, err)
+		return
+	}
+	response.Success(c, gin.H{"ok": true})
+}
+func (h *PaymentHandler) SetPlaza(c *gin.Context) {
+	actor, ok := middleware.GetAuthSubjectFromContext(c)
+	if !ok {
+		response.Unauthorized(c, "请重新登录")
+		return
+	}
+	id, ok := parseIDParam(c, "id")
+	if !ok {
+		return
+	}
+	var req struct {
+		Enabled *bool `json:"enabled" binding:"required"`
+	}
+	if c.ShouldBindJSON(&req) != nil {
+		response.BadRequest(c, "请选择广场状态")
+		return
+	}
+	if err := h.paymentService.SetCampaignPlaza(c.Request.Context(), id, actor.UserID, *req.Enabled); err != nil {
+		response.ErrorFrom(c, err)
+		return
+	}
+	response.Success(c, gin.H{"enabled": *req.Enabled})
 }

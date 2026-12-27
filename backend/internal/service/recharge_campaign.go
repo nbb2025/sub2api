@@ -60,7 +60,7 @@ type RechargePrice struct {
 
 type RechargeSelection struct {
 	Campaign int64         `json:"campaign"`
-	Action   string        `json:"action"` // open or join by invitation
+	Action   string        `json:"action"` // open, join by private invitation, or plaza by display ID
 	Code     string        `json:"code,omitempty"`
 	Price    RechargePrice `json:"price"`
 	Total    int64         `json:"total"`

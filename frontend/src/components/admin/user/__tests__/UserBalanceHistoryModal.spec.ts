@@ -29,6 +29,21 @@ async function openDialog() {
 }
 
 describe('UserBalanceHistoryModal request ordering', () => {
+  it('separates team payouts from manual adjustments and shows the full order', async () => {
+    mocks.getUserBalanceHistory.mockResolvedValueOnce({
+      items: [{ id: -4073, code: 'PAY-4073', type: 'team_reward', value: 20, notes: 'New Year' },
+        { id: 42, type: 'admin_balance', value: 20, notes: 'Makeup' }],
+      total: 2, total_recharged: 180
+    })
+    const wrapper = await openDialog()
+    await flushPromises()
+    expect(wrapper.text()).toContain('admin.users.typeTeamReward')
+    expect(wrapper.text()).toContain('New Year')
+    expect(wrapper.text()).toContain('PAY-4073')
+    expect(wrapper.text()).toContain('Makeup')
+    expect(wrapper.text()).toContain('$180.00')
+  })
+
   it('keeps the new user history when an old response finishes later', async () => {
     const old = deferred()
     mocks.getUserBalanceHistory.mockReturnValueOnce(old.promise).mockResolvedValueOnce(result(20))

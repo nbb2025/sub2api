@@ -45,6 +45,8 @@ func RegisterPaymentRoutes(
 	{
 		authenticated.POST("/team-orders", paymentHandler.CreateTeamOrder)
 		authenticated.GET("/campaigns", paymentHandler.RechargeOverview)
+		authenticated.GET("/campaigns/:campaign/plaza", paymentHandler.Plaza)
+		authenticated.PUT("/campaigns/:campaign/teams/:team/listing", paymentHandler.TeamListing)
 		authenticated.POST("/cards/:order/open", paymentHandler.OpenRechargeCard)
 		authenticated.POST("/teams/:code/share", paymentHandler.ShareRechargeTeam)
 		authenticated.GET("/config", paymentHandler.GetPaymentConfig)
@@ -102,6 +104,9 @@ func RegisterPaymentRoutes(
 	{
 		// Dashboard
 		adminGroup.GET("/campaigns", adminPaymentHandler.Campaigns)
+		adminGroup.GET("/campaigns/:id/teams", adminPaymentHandler.AdminTeams)
+		adminGroup.PUT("/campaigns/:id/teams/:team", adminPaymentHandler.EditTeam)
+		adminGroup.PUT("/campaigns/:id/plaza", adminPaymentHandler.SetPlaza)
 		adminGroup.POST("/campaigns", adminPaymentHandler.CreateCampaign)
 		adminGroup.PUT("/campaigns/:id/enabled", adminPaymentHandler.SetCampaignEnabled)
 		adminGroup.GET("/dashboard", adminPaymentHandler.GetDashboard)

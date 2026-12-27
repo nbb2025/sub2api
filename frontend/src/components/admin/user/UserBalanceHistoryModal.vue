@@ -42,7 +42,7 @@
             <template v-else>&nbsp;</template>
           </p>
           <p class="ml-4 flex-shrink-0 text-xs text-gray-500 dark:text-dark-400">
-            {{ t('admin.users.totalRecharged') }}: <span class="font-semibold text-emerald-600 dark:text-emerald-400">${{ totalRecharged.toFixed(2) }}</span>
+            {{ t('admin.users.historyTotalRecharged') }}: <span class="font-semibold text-emerald-600 dark:text-emerald-400">${{ totalRecharged.toFixed(2) }}</span>
           </p>
         </div>
       </div>
@@ -85,6 +85,9 @@
         </svg>
       </div>
 
+      <button v-else-if="failed" type="button" class="btn btn-secondary w-full" @click="loadHistory(currentPage)">
+        {{ t('admin.users.failedToLoadBalanceHistory') }} · {{ t('common.refresh') }}
+      </button>
       <!-- Empty state -->
       <div v-else-if="history.length === 0" class="py-8 text-center">
         <p class="text-sm text-gray-500">{{ t('admin.users.noBalanceHistory') }}</p>
@@ -94,7 +97,7 @@
       <div v-else class="max-h-[28rem] space-y-3 overflow-y-auto">
         <div
           v-for="item in history"
-          :key="item.id"
+          :key="isReward(item.type) ? item.type + item.code : item.id"
           class="rounded-xl border border-gray-200 bg-white p-4 dark:border-dark-600 dark:bg-dark-800"
         >
           <div class="flex items-start justify-between">
@@ -131,7 +134,9 @@
                 {{ formatValue(item) }}
               </p>
               <p
-                v-if="isAdminType(item.type)"
+                v-if="isReward(item.type)" class="whitespace-nowrap font-mono text-xs text-gray-500 dark:text-gray-400">{{ item.code }}</p>
+              <p
+                v-else-if="isAdminType(item.type)"
                 class="text-xs text-gray-400 dark:text-dark-500"
               >
                 {{ t('redeem.adminAdjustment') }}
@@ -148,7 +153,7 @@
       </div>
 
       <!-- Pagination -->
-      <div v-if="totalPages > 1" class="flex items-center justify-center gap-2 pt-2">
+      <div v-if="!failed && !loading && totalPages > 1" class="flex items-center justify-center gap-2 pt-2">
         <button
           :disabled="currentPage <= 1"
           class="btn btn-secondary px-3 py-1 text-sm"
@@ -187,6 +192,7 @@ const { t } = useI18n()
 
 const history = ref<BalanceHistoryItem[]>([])
 const loading = ref(false)
+const failed = ref(false)
 const currentPage = ref(1)
 const total = ref(0)
 const totalRecharged = ref(0)
@@ -202,6 +208,10 @@ const totalPages = computed(() => Math.ceil(total.value / pageSize) || 1)
 const typeOptions = computed(() => [
   { value: '', label: t('admin.users.allTypes') },
   { value: 'balance', label: t('admin.users.typeBalance') },
+  { value: 'campaign_reward', label: t('admin.users.typeCampaignReward') },
+  { value: 'team_reward', label: t('admin.users.typeTeamReward') },
+  { value: 'leader_reward', label: t('admin.users.typeLeaderReward') },
+  { value: 'draw_reward', label: t('admin.users.typeDrawReward') },
   { value: 'affiliate_balance', label: t('admin.users.typeAffiliateBalance') },
   { value: 'admin_balance', label: t('admin.users.typeAdminBalance') },
   { value: 'concurrency', label: t('admin.users.typeConcurrency') },
@@ -210,17 +220,21 @@ const typeOptions = computed(() => [
 ])
 
 // Watch modal open
-watch(() => props.show, (v) => {
+watch(() => [props.show, props.user?.id] as const, ([v]) => {
   requestVersion++
   if (v && props.user) {
+    history.value = []
+    totalRecharged.value = 0
+    total.value = 0
     typeFilter.value = ''
     loadHistory(1)
   }
-})
+}, { immediate: true })
 
-const loadHistory = async (page: number) => {
+async function loadHistory(page: number) {
   if (!props.user) return
   const version = ++requestVersion
+  failed.value = false
   loading.value = true
   currentPage.value = page
   try {
@@ -236,6 +250,7 @@ const loadHistory = async (page: number) => {
     totalRecharged.value = res.total_recharged || 0
   } catch (error) {
     if (version !== requestVersion) return
+    failed.value = true
     console.error('Failed to load balance history:', error)
   } finally {
     if (version === requestVersion) loading.value = false
@@ -246,7 +261,8 @@ const loadHistory = async (page: number) => {
 const isAdminType = (type: string) => type === 'admin_balance' || type === 'admin_concurrency'
 
 // Helper: check if balance type (includes admin_balance)
-const isBalanceType = (type: string) => type === 'balance' || type === 'admin_balance' || type === 'affiliate_balance'
+const isReward = (type: string) => ['team_reward', 'leader_reward', 'draw_reward'].includes(type)
+const isBalanceType = (type: string) => isReward(type) || type === 'balance' || type === 'admin_balance' || type === 'affiliate_balance'
 
 // Helper: check if subscription type
 const isSubscriptionType = (type: string) => type === 'subscription'
@@ -302,6 +318,9 @@ const getItemTitle = (item: BalanceHistoryItem) => {
   switch (item.type) {
     case 'balance':
       return t('redeem.balanceAddedRedeem')
+    case 'team_reward': return t('admin.users.typeTeamReward')
+    case 'leader_reward': return t('admin.users.typeLeaderReward')
+    case 'draw_reward': return t('admin.users.typeDrawReward')
     case 'affiliate_balance':
       return t('redeem.balanceAddedAffiliate')
     case 'admin_balance':

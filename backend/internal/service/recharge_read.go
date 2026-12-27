@@ -13,13 +13,16 @@ import (
 )
 
 type RechargeOffer struct {
-	ID        int64            `json:"id"`
-	Rules     RechargeCampaign `json:"rules"`
-	Price     RechargePrice    `json:"price"`
-	Remaining []RechargePrize  `json:"remaining,omitempty"`
+	PlazaEnabled bool             `json:"plaza_enabled,omitempty"`
+	ID           int64            `json:"id"`
+	Rules        RechargeCampaign `json:"rules"`
+	Price        RechargePrice    `json:"price"`
+	Remaining    []RechargePrize  `json:"remaining,omitempty"`
 }
 
 type RechargeTeamView struct {
+	Listing  string `json:"listing,omitempty"`
+	Revision int64  `json:"revision,omitempty"`
 	RechargeOffer
 	DisplayID   string     `json:"display_id"`
 	RelayRoll   int        `json:"relay_roll,omitempty"`
@@ -39,18 +42,28 @@ type RechargeTeamView struct {
 	Reserved    int        `json:"reserved"`
 	Available   bool       `json:"available"`
 }
+type RechargePlazaInfo struct {
+	ID    int64     `json:"id"`
+	Title string    `json:"title"`
+	End   time.Time `json:"end"`
+}
+
 type RechargeOverview struct {
-	ServerNow    time.Time          `json:"server_now"`
-	NextChangeAt *time.Time         `json:"next_change_at,omitempty"`
-	Cards        []RechargeCard     `json:"cards"`
-	ShareReady   bool               `json:"share_ready"`
-	Offers       []RechargeOffer    `json:"offers"`
-	Mine         []RechargeTeamView `json:"mine"`
-	Rewards      []json.RawMessage  `json:"rewards"`
+	Plazas       []RechargePlazaInfo `json:"plazas,omitempty"`
+	ServerNow    time.Time           `json:"server_now"`
+	NextChangeAt *time.Time          `json:"next_change_at,omitempty"`
+	Cards        []RechargeCard      `json:"cards"`
+	ShareReady   bool                `json:"share_ready"`
+	Offers       []RechargeOffer     `json:"offers"`
+	Mine         []RechargeTeamView  `json:"mine"`
+	Rewards      []json.RawMessage   `json:"rewards"`
 }
 
 const teamViewSQL = `SELECT jsonb_build_object(
   'id',c.id,'rules',CASE WHEN ` + teamReferralWindow + ` THEN c.rules ELSE c.rules-'permanent_aff' END,'price',t.price,'code',t.code,'display_id',t.display_id,'is_host',t.host_user_id=$1,'confirmed',m.confirmed,
+  'plaza_enabled',c.plaza_enabled AND c.enabled,
+  'listing',CASE WHEN t.host_user_id=$1 THEN t.listing END,
+  'revision',CASE WHEN t.host_user_id=$1 THEN t.revision END,
   'relay_roll',t.relay_roll,'shared_roll',t.shared_roll,'bonus_rate',t.bonus_rate,
   'leader_roll',CASE WHEN t.host_user_id=$1 OR (c.rules->>'report')::bool THEN t.leader_roll END,
   'report_total',CASE WHEN t.state='won' AND (c.rules->>'report')::bool THEN
@@ -110,22 +123,29 @@ func (s *PaymentService) RechargeOverview(ctx context.Context, uid int64) (*Rech
 	// of a boundary. No future campaign details are exposed.
 	out := &RechargeOverview{ShareReady: rechargeLinks().configured(), Offers: []RechargeOffer{}}
 	var next sql.NullTime
-	var rawOffers []byte
+	var rawOffers, rawPlazas []byte
 	err = campaignRow(ctx, s.entClient, `WITH scheduled AS (
-        SELECT id,rules,remaining,(rules->>'start')::timestamptz AS starts_at,(rules->>'end')::timestamptz AS ends_at
+        SELECT id,rules,remaining,plaza_enabled,(rules->>'start')::timestamptz AS starts_at,(rules->>'end')::timestamptz AS ends_at
         FROM recharge_campaigns WHERE enabled AND (rules->>'end')::timestamptz>now()
     ) SELECT now(),min(CASE WHEN starts_at>now() THEN starts_at ELSE ends_at END),
-        coalesce(jsonb_agg(jsonb_build_object('id',id,'rules',rules,'remaining',remaining) ORDER BY id DESC)
+        coalesce(jsonb_agg(jsonb_build_object('id',id,'rules',rules,'remaining',remaining,'plaza_enabled',plaza_enabled) ORDER BY id DESC)
         FILTER (WHERE starts_at<=now() AND (coalesce((rules->>'card_rate')::int,0)=0 OR (
             (SELECT count(*) FROM recharge_cards k WHERE k.campaign_id=c.id AND k.state IN ('ready','used'))<(rules->>'capacity')::int
             AND (SELECT count(*) FROM recharge_cards k WHERE k.campaign_id=c.id AND k.user_id=$1 AND k.state='ready')+
                 (SELECT count(*) FROM `+rechargeSeats+` e WHERE e.campaign_id=c.id AND e.user_id=$1 AND e.state<>'released') < (rules->>'limit')::int
-        ))), '[]'::jsonb) FROM scheduled c`, []any{uid}, &out.ServerNow, &next, &rawOffers)
+        ))), '[]'::jsonb),
+        coalesce(jsonb_agg(jsonb_build_object('id',id,'title',rules->>'title','end',ends_at) ORDER BY id DESC)
+        FILTER (WHERE starts_at<=now() AND plaza_enabled AND rules->>'kind'<>'draw'),'[]'::jsonb)
+        FROM scheduled c`, []any{uid}, &out.ServerNow, &next, &rawOffers, &rawPlazas)
 	if err != nil {
 		return nil, err
 	}
 	if next.Valid {
 		out.NextChangeAt = &next.Time
+	}
+	// Active public teams can still accept members after the final group card was issued.
+	if err := json.Unmarshal(rawPlazas, &out.Plazas); err != nil {
+		return nil, err
 	}
 	var rows []RechargeOffer
 	if err := json.Unmarshal(rawOffers, &rows); err != nil {
@@ -179,9 +199,11 @@ func (s *PaymentService) AdminCampaigns(ctx context.Context) ([]json.RawMessage,
 	return campaignJSON[json.RawMessage](ctx, s.entClient, `WITH payouts AS (SELECT CASE WHEN r.slot>0 THEN coalesce(e.draw_campaign_id,e.campaign_id) ELSE e.campaign_id END AS campaign_id,r.*,o.refunded
         FROM recharge_entries e JOIN recharge_rewards r USING(order_id)
         JOIN `+rechargeOrders+` o ON o.id=e.order_id AND o.user_id=e.user_id)
-        SELECT jsonb_build_object('id',c.id,'rules',c.rules,'enabled',c.enabled,
+        SELECT jsonb_build_object('id',c.id,'rules',c.rules,'enabled',c.enabled,'plaza_enabled',c.plaza_enabled,
         'cards',(SELECT count(*) FROM recharge_cards k WHERE k.campaign_id=c.id AND k.state IN ('ready','used')),
         'opened',(SELECT count(DISTINCT e.team_code) FROM recharge_entries e WHERE e.campaign_id=c.id AND e.state='counted'),
+        'active',(SELECT count(*) FROM recharge_teams WHERE campaign_id=c.id AND state='open' AND expires_at>now()),
+        'listed',(SELECT count(*) FROM recharge_teams WHERE campaign_id=c.id AND state='open' AND expires_at>now() AND listing='public'),
         'won',(SELECT count(*) FROM recharge_teams WHERE campaign_id=c.id AND state='won'),
         'sprint_wins',(SELECT count(*) FROM recharge_teams WHERE campaign_id=c.id AND sprint_won),
         'paid',(SELECT count(*) FROM recharge_entries e JOIN `+rechargeOrders+` o ON o.id=e.order_id

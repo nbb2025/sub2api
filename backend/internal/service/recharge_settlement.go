@@ -103,7 +103,7 @@ func rewardRate(n int) int {
 func advanceTeam(ctx context.Context, c *dbent.Client, code string, r RechargeCampaign) error {
 	// A team always settles under its campaign lock, including its second
 	// participant's roll. Retries reuse all committed draws.
-	if _, err := c.ExecContext(ctx, `UPDATE recharge_teams SET state='open',
+	if _, err := c.ExecContext(ctx, `UPDATE recharge_teams SET state='open', opened_at=now(),
 		expires_at=LEAST(now()+$2::int*interval '1 hour',$3::timestamptz),
 		sprint_until=CASE WHEN $4::int>0 THEN LEAST(now()+$4::int*interval '1 minute',$3::timestamptz) END
 		WHERE code=$1 AND state='opening'`, code, r.Hours, r.End, r.SprintMinutes); err != nil {

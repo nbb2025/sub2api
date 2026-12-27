@@ -175,6 +175,10 @@ func TestRechargePostgres(t *testing.T) {
 	require.NoError(t, err)
 	exec(string(sql))
 	exec(string(sql))
+	mgmt, err := migrations.FS.ReadFile("255_recharge_team_management.sql")
+	require.NoError(t, err)
+	exec(string(mgmt))
+	exec(string(mgmt))
 	repo := &campaignUsers{}
 	s := &PaymentService{entClient: c, userRepo: repo, configService: NewPaymentConfigService(c, &paymentConfigSettingRepoStub{values: map[string]string{SettingBalanceRechargeMult: "0.2"}}, nil)}
 	r := exampleRecharge()

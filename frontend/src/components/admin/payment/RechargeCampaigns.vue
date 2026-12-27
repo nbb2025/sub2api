@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, reactive, ref } from 'vue'
 import { useI18n } from 'vue-i18n'
+import RechargeTeams from './RechargeTeams.vue'
 import { apiClient } from '@/api/client'
 
 interface Rules {
@@ -26,9 +27,12 @@ interface Rules {
   prizes?: { cents: number; count: number }[]
 }
 interface Campaign {
+  plaza_enabled?: boolean
   id: number
   rules: Rules
   enabled: boolean
+  active?: number
+  listed?: number
   opened: number
   won: number
   sprint_wins: number
@@ -54,6 +58,27 @@ const draft = reactive({
   prizes: [{ credit: 0, count: 90 }, { credit: 1, count: 10 }]
 })
 const creating = ref(false)
+const expanded = ref<number>()
+function manage(id:number) { expanded.value = expanded.value===id ? undefined : id }
+function togglePlaza(item: Campaign) {
+  const enabled=!item.plaza_enabled
+  if(!window.confirm(enabled
+    ? l('开启本活动广场？仅团长自愿公开或管理员单独上架的团可见。','Open this plaza? Only explicitly listed teams will appear.')
+    : l('关闭广场后，广场停止接收新订单。原有私邀链接和在途订单不受影响。','Close the plaza? Invite links and existing orders are unaffected.'))) return
+  void run(async()=>{await apiClient.put(base+'/'+item.id+'/plaza',{enabled})})
+}
+function copyCampaign(item:Campaign) {
+  const r=item.rules
+  Object.assign(draft,{ kind:r.kind, title:r.title, currency:r.currency,face:r.face/100,
+    off:r.off||10,gift:r.gift/100||3,card:!!r.card_rate,cardRate:r.card_rate||10,
+    relay:!!r.relay,shared:!!r.shared,leader:!!r.leader,report:!!r.report,permanentAff:!!r.permanent_aff,
+    size:r.size||3,hours:r.hours||24,sprint:!!r.sprint_minutes,sprintMinutes:r.sprint_minutes||15,
+    capacity:r.capacity||10,limit:r.limit,start:localTime(new Date()),end:localTime(new Date(Date.now()+7*86400000)),
+    prizes:r.prizes?.length?r.prizes.map(p=>({credit:p.cents/100,count:p.count})):[{credit:1,count:10}]})
+  creating.value=true
+  expanded.value=undefined
+  window.requestAnimationFrame(()=>document.getElementById('recharge-draft')?.scrollIntoView({block:'start'}))
+}
 const busy = ref(false)
 const error = ref('')
 const campaigns = ref<Campaign[]>([])
@@ -123,7 +148,7 @@ onMounted(() => void run())
       </div>
     </header>
     <p v-if="error" class="text-sm text-red-500" role="alert">{{ error }}</p>
-    <form v-if="creating" class="space-y-4" @submit.prevent="save">
+    <form id="recharge-draft" v-if="creating" class="space-y-4" @submit.prevent="save">
       <div class="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
         <label>{{ l('活动名称','Public title') }}<input v-model="draft.title" class="input" required maxlength="64" /></label>
         <label>{{ l('活动类型','Type') }}<select v-model="draft.kind" class="input"><option v-for="(label,key) in kinds" :key="key" :value="key">{{ label }}</option></select></label>
@@ -141,7 +166,7 @@ onMounted(() => void run())
         <label>{{ l('结束时间（本地）','Ends (local)') }}<input v-model="draft.end" class="input" type="datetime-local" required /></label>
       </div>
       <fieldset v-if="!isDraw" class="space-y-2 rounded-xl border border-gray-200 p-4 dark:border-dark-600">
-        <p class="text-sm">{{ l('仅限邀请参团。成团人数包含团长，开团前需配置短链服务。','Invite only. Group size includes the host. A short-link provider is required.') }}</p>
+        <p class="text-sm">{{ l('默认仅邀请。活动保存后可单独开放广场，团长或管理员确认上架后才会公开。开团前需配置短链。','Invite-only by default. Only explicitly listed groups appear in the plaza. Hosting requires short links.') }}</p>
         <label class="sprint-toggle"><input v-model="draft.sprint" type="checkbox" />
           {{ l('限时翻倍 · 全员成团奖励 ×2','Double the group bonus for a fast finish') }}
         </label>
@@ -193,12 +218,24 @@ onMounted(() => void run())
         <p class="text-sm">
           {{ l('参与订单','Orders') }} {{ item.paid }} ·
           <template v-if="item.rules.kind==='draw'">{{ l('已抽','Drawn') }} {{ item.draws }}</template>
-          <template v-else>{{ l('成团 / 开团','Full / Started') }} {{ item.won }} / {{ item.opened }}</template>
+          <template v-else>{{ l('成团 / 开团','Full / Started') }} {{ item.won }} / {{ item.opened }}
+            · {{ l('进行中','Active') }} {{ item.active ?? 0 }} · {{ l('已设公开','Listed') }} {{ item.listed ?? 0 }}</template>
           <template v-if="item.rules.card_rate"> · {{ l('已发团卡','Cards issued') }} {{ item.cards }}</template>
           · {{ l('已发放','Credited') }} {{ money(item.credited) }} · {{ l('待发','Pending') }} {{ item.pending }}
         </p>
       </div>
       <button :disabled="busy" class="btn" :class="item.enabled?'btn-secondary':'btn-primary'" @click="toggle(item)">{{ item.enabled ? l('暂停','Pause') : l('开启','Enable') }}</button>
+      <div class="flex w-full flex-wrap items-center gap-2">
+        <template v-if="item.rules.kind!=='draw'">
+          <button class="btn btn-secondary" :aria-expanded="expanded===item.id" @click="manage(item.id)">{{ expanded===item.id?l('收起拼团','Collapse'):l('管理拼团','Manage groups') }}</button>
+          <button class="btn btn-secondary" :disabled="busy" :aria-pressed="!!item.plaza_enabled" @click="togglePlaza(item)">
+            <span class="mr-2 inline-block h-2 w-2 rounded-full" :class="item.plaza_enabled?'bg-emerald-500':'bg-gray-400'"></span>
+            {{ item.plaza_enabled?l('关闭拼团广场','Close plaza'):l('开放拼团广场','Open plaza') }}
+          </button>
+        </template>
+        <button class="btn btn-secondary" :disabled="busy" @click="copyCampaign(item)">{{ l('复制为新活动','Duplicate campaign') }}</button>
+      </div>
+      <RechargeTeams v-if="expanded===item.id" :campaign="item" />
     </article>
   </section>
 </template>
