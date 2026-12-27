@@ -644,6 +644,15 @@ export async function syncUpstreamModels(id: number): Promise<SyncUpstreamModels
   return data
 }
 
+// This action only refreshes capability evidence for the saved upstream.
+// Keep it separate from callers that merge a returned catalogue into the whitelist.
+export async function syncResponsesModes(id: number) {
+  const { data } = await apiClient.post<{
+    responses_modes: { model: string; verified: boolean; persistent: boolean; observed_at: string }
+  }>(`/admin/accounts/${id}/models/sync-upstream?include=responses_modes`)
+  return data.responses_modes
+}
+
 export interface SyncUpstreamPreviewParams {
   platform: string
   type: string
@@ -1181,6 +1190,7 @@ export const accountsAPI = {
   setSchedulable,
   getAvailableModels,
   syncUpstreamModels,
+  syncResponsesModes,
   syncUpstreamModelsPreview,
   generateAuthUrl,
   exchangeCode,

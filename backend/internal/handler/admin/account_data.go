@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"strconv"
 	"strings"
 	"time"
@@ -188,6 +189,10 @@ func (h *AccountHandler) ExportData(c *gin.Context) {
 	dataAccounts := make([]DataAccount, 0, len(accounts))
 	for i := range accounts {
 		acc := accounts[i]
+		if _, ok := acc.Extra[service.OpenAIResponsesModesExtraKey]; ok {
+			acc.Extra = maps.Clone(acc.Extra)
+			delete(acc.Extra, service.OpenAIResponsesModesExtraKey)
+		}
 		var proxyKey *string
 		if acc.ProxyID != nil {
 			if key, ok := proxyKeyByID[*acc.ProxyID]; ok {

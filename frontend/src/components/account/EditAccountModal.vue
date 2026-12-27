@@ -2269,6 +2269,20 @@
         >
           {{ t('admin.accounts.openai.responsesModeTextDisabledHint') }}
         </div>
+        <div v-if="canSyncResponsesModes" class="flex items-center justify-between gap-4">
+          <p class="text-xs text-gray-500 dark:text-gray-400">
+            {{ t('admin.accounts.openai.syncPersistentHint') }}
+          </p>
+          <button
+            type="button"
+            class="btn btn-secondary btn-sm shrink-0"
+            data-testid="sync-openai-persistent"
+            :disabled="syncingResponsesModes"
+            @click="syncResponsesModes"
+          >
+            {{ t(syncingResponsesModes ? 'admin.accounts.syncUpstreamModelsLoading' : 'admin.accounts.openai.syncPersistent') }}
+          </button>
+        </div>
         <div>
           <label class="input-label mb-2 block">{{ t('admin.accounts.openai.endpointCapabilities') }}</label>
           <div class="grid grid-cols-1 gap-2 sm:grid-cols-2">
@@ -4728,6 +4742,43 @@ const openAIResponsesStatusKey = computed(() => {
   }
   return 'admin.accounts.openai.responsesStatusAutoUnknown'
 })
+const syncingResponsesModes = ref(false)
+const canSyncResponsesModes = computed(() => {
+  const account = props.account
+  if (!account?.id || account.platform !== 'openai' || account.type !== 'apikey' ||
+      !openAITextGenerationCapabilityEnabled.value || account.extra?.openai_responses_supported === false ||
+      openAIResponsesMode.value === 'force_chat_completions' || editApiKey.value.trim()) return false
+  const savedURL = String(account.credentials?.base_url ?? '').trim()
+  if (!savedURL || editBaseUrl.value.trim() !== savedURL ||
+      openAIResponsesMode.value !== normalizeOpenAIResponsesMode(account.extra?.openai_responses_mode)) return false
+  try {
+    return new URL(savedURL).hostname !== 'api.openai.com'
+  } catch {
+    return false
+  }
+})
+
+const syncResponsesModes = async () => {
+  const id = props.account?.id
+  if (!id || syncingResponsesModes.value || !canSyncResponsesModes.value) return
+  syncingResponsesModes.value = true
+  try {
+    const modes = await adminAPI.accounts.syncResponsesModes(id)
+    if (props.account?.id !== id || !props.show) return
+    if (modes?.model === 'gpt-6.3-astra' && modes.verified === true && modes.persistent === true) {
+      appStore.showSuccess(t('admin.accounts.openai.syncPersistentConfirmed'))
+    } else {
+      appStore.showInfo(t('admin.accounts.openai.syncPersistentUnavailable'))
+    }
+  } catch (error) {
+    if (props.account?.id === id && props.show) {
+      appStore.showError(extractApiErrorMessage(error, t('admin.accounts.syncUpstreamModelsFailed')))
+    }
+  } finally {
+    syncingResponsesModes.value = false
+  }
+}
+
 const openAICompactStatusKey = computed(() => {
   const extra = props.account?.extra as Record<string, unknown> | undefined
   if (!props.account || props.account.platform !== 'openai') return ''

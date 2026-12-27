@@ -3132,7 +3132,12 @@ func (h *AccountHandler) SyncUpstreamModels(c *gin.Context) {
 		return
 	}
 
-	catalog, err := h.accountTestService.SyncUpstreamModelCatalog(c.Request.Context(), account)
+	var catalog *service.UpstreamModelCatalog
+	if c.Query("include") == "responses_modes" {
+		catalog, err = h.accountTestService.SyncOpenAIResponsesModes(c.Request.Context(), account)
+	} else {
+		catalog, err = h.accountTestService.SyncUpstreamModelCatalog(c.Request.Context(), account)
+	}
 	if err != nil {
 		var syncErr *service.UpstreamModelSyncError
 		if errors.As(err, &syncErr) {

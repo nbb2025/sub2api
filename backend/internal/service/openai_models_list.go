@@ -309,6 +309,14 @@ func ApplyPinnedCodexModelsMapping(response *OpenAIModelsResponse, account *Acco
 // FetchPinnedOpenAIModelsList includes explicitly enabled scheduler fallback.
 // An authoritative empty catalog is success, including after group filtering.
 func (s *OpenAIGatewayService) FetchPinnedOpenAIModelsList(ctx context.Context, group *Group, maxAccountSwitches int, ifNoneMatch string) (*OpenAIModelsResponse, *Account, error) {
+	return s.fetchPinnedOpenAIModelsList(ctx, group, nil, maxAccountSwitches, ifNoneMatch)
+}
+
+func (s *OpenAIGatewayService) FetchPinnedOpenAIModelsListForKey(ctx context.Context, key *APIKey, maxAccountSwitches int, ifNoneMatch string) (*OpenAIModelsResponse, *Account, error) {
+	return s.fetchPinnedOpenAIModelsList(ctx, key.Group, key, maxAccountSwitches, ifNoneMatch)
+}
+
+func (s *OpenAIGatewayService) fetchPinnedOpenAIModelsList(ctx context.Context, group *Group, key *APIKey, maxAccountSwitches int, ifNoneMatch string) (*OpenAIModelsResponse, *Account, error) {
 	fetch := func(ctx context.Context, account *Account) (*OpenAIModelsResponse, error) {
 		response, err := s.FetchOpenAIModelsList(ctx, account)
 		if err != nil {
@@ -324,9 +332,9 @@ func (s *OpenAIGatewayService) FetchPinnedOpenAIModelsList(ctx context.Context, 
 	if err != nil {
 		return nil, nil, err
 	}
-	models := make([]json.RawMessage, 0)
 	modelIDs := make([]string, 0)
 	byID := make(map[string]json.RawMessage)
+	denied := make(map[string]bool)
 	for _, result := range results {
 		_, entries, err := modelCatalogEntries(result.response.Body, "data")
 		if err != nil {
@@ -334,16 +342,44 @@ func (s *OpenAIGatewayService) FetchPinnedOpenAIModelsList(ctx context.Context, 
 		}
 		for _, raw := range entries {
 			var model struct {
-				ID string `json:"id"`
+				ID        string          `json:"id"`
+				Direct    json.RawMessage `json:"supports_persistent"`
+				Modes     json.RawMessage `json:"responses_modes"`
+				Verified  json.RawMessage `json:"verified"`
+				Reasoning json.RawMessage `json:"reasoning"`
+				Thinking  json.RawMessage `json:"supports_thinking"`
 			}
 			if err := json.Unmarshal(raw, &model); err != nil {
 				return nil, nil, err
 			}
-			if _, exists := byID[model.ID]; !exists {
-				byID[model.ID] = raw
-				modelIDs = append(modelIDs, model.ID)
-				models = append(models, raw)
+			// A discovery pin can veto a capability, never grant it to the pool.
+			if model.Direct != nil && string(model.Direct) != "true" || model.Verified != nil && string(model.Verified) != "true" ||
+				string(model.Reasoning) == "false" || string(model.Thinking) == "false" {
+				denied[model.ID] = true
 			}
+			if model.Modes != nil {
+				var modes map[string]json.RawMessage
+				if json.Unmarshal(model.Modes, &modes) != nil || string(modes["verified"]) != "true" || string(modes["persistent"]) != "true" {
+					denied[model.ID] = true
+				}
+			}
+			if _, exists := byID[model.ID]; exists {
+				continue
+			}
+			if model.Direct != nil || model.Modes != nil {
+				var fields map[string]json.RawMessage
+				if err := json.Unmarshal(raw, &fields); err != nil {
+					return nil, nil, err
+				}
+				delete(fields, "supports_persistent")
+				delete(fields, "responses_modes")
+				raw, err = json.Marshal(fields)
+				if err != nil {
+					return nil, nil, err
+				}
+			}
+			byID[model.ID] = raw
+			modelIDs = append(modelIDs, model.ID)
 		}
 	}
 	if GroupAllowsImageGeneration(group) {
@@ -359,16 +395,29 @@ func (s *OpenAIGatewayService) FetchPinnedOpenAIModelsList(ctx context.Context, 
 				}
 				byID[model.ID] = raw
 				modelIDs = append(modelIDs, model.ID)
-				models = append(models, raw)
 			}
 		}
 	}
 	if group.ModelAllowlistEnabled() {
 		modelIDs = group.ModelAllowlist.FilterForListing(modelIDs)
 	}
-	if filter := s.channelService.modelListingFilter(ctx, group.ID); filter != nil || group.ModelAllowlistEnabled() {
-		models = selectModelCatalogEntries(byID, filter.FilterIDs(modelIDs))
+	modelIDs = s.channelService.modelListingFilter(ctx, group.ID).FilterIDs(modelIDs)
+	persistent := persistentModelsForKey(ctx, key, modelIDs, s.accountRepo, s.channelService, s.cfg.UsesSharedSimpleModePool())
+	for id := range persistent {
+		if denied[id] {
+			continue
+		}
+		var fields map[string]json.RawMessage
+		if err := json.Unmarshal(byID[id], &fields); err != nil {
+			return nil, nil, err
+		}
+		fields["supports_persistent"] = json.RawMessage("true")
+		byID[id], err = json.Marshal(fields)
+		if err != nil {
+			return nil, nil, err
+		}
 	}
+	models := selectModelCatalogEntries(byID, modelIDs)
 	body, err := json.Marshal(struct {
 		Object string            `json:"object"`
 		Data   []json.RawMessage `json:"data"`

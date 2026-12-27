@@ -838,6 +838,10 @@ export default {
           '仅对 OpenAI API Key 生效。开启后该账号才允许使用 OpenAI WebSocket Mode 协议。',
         responsesWebsocketsV2PassthroughHint: '当前已开启自动透传：仅影响 HTTP 透传链路，不影响 WS mode。',
         responsesMode: 'Responses API 支持',
+        syncPersistent: '同步 Persistent 能力',
+        syncPersistentHint: '仅查询已保存上游的 GPT-6.3 Astra 能力，结果最长有效 24 小时。不会调用模型或修改白名单。',
+        syncPersistentConfirmed: '上游已确认支持 Persistent，分组上限和其他线路仍会影响显示。',
+        syncPersistentUnavailable: '上游未确认支持 Persistent，选项将保持隐藏。',
         responsesModeDesc:
           '仅对 OpenAI API Key 的文本转发链路生效。自动跟随探测结果，强制模式会覆盖自动探测。',
         responsesModeAuto: '自动',

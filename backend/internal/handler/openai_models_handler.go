@@ -14,7 +14,7 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
-func (h *GatewayHandler) pinnedOpenAIModels(c *gin.Context, group *service.Group) {
+func (h *GatewayHandler) pinnedOpenAIModels(c *gin.Context, key *service.APIKey) {
 	if c.Request.Context().Err() != nil {
 		return
 	}
@@ -26,8 +26,8 @@ func (h *GatewayHandler) pinnedOpenAIModels(c *gin.Context, group *service.Group
 	if c.Param("model") != "" {
 		etag = "" // A collection ETag cannot validate a single-model representation.
 	}
-	response, account, err := h.openAIGatewayService.FetchPinnedOpenAIModelsList(
-		c.Request.Context(), group, h.maxAccountSwitches, etag,
+	response, account, err := h.openAIGatewayService.FetchPinnedOpenAIModelsListForKey(
+		c.Request.Context(), key, h.maxAccountSwitches, etag,
 	)
 	if c.Request.Context().Err() != nil {
 		return
@@ -67,11 +67,15 @@ func writeOpenAIModelsResponse(c *gin.Context, manifest *service.OpenAIModelsRes
 // Both discovery endpoints consume the same final catalogue, after group/platform
 // selection and allowlist filtering. Preserve every field on the selected entry.
 func writeModelsListResponse(c *gin.Context, models any) {
+	writeModelCatalogResponse(c, models, nil)
+}
+
+func writeModelCatalogResponse(c *gin.Context, models any, persistent map[string]bool) {
 	var group *service.Group
 	if key, ok := middleware2.GetAPIKeyFromContext(c); ok && key != nil {
 		group = key.Group
 	}
-	response := gin.H{"object": "list", "data": modelListWithThinkingLevels(models, group)}
+	response := gin.H{"object": "list", "data": modelListWithThinkingLevels(models, group, persistent)}
 	if c.Param("model") == "" {
 		c.JSON(http.StatusOK, response)
 		return
@@ -86,16 +90,17 @@ func writeModelsListResponse(c *gin.Context, models any) {
 
 // Decorate only these two wire formats. Leave global default slices and other
 // providers' model shapes untouched, including for single-model retrieval.
-func modelListWithThinkingLevels(models any, group *service.Group) any {
+func modelListWithThinkingLevels(models any, group *service.Group, persistent map[string]bool) any {
 	switch items := models.(type) {
 	case []openai.Model:
 		type item struct {
 			openai.Model
-			ThinkingLevels []string `json:"thinking_levels,omitzero"`
+			SupportsPersistent bool     `json:"supports_persistent,omitempty"`
+			ThinkingLevels     []string `json:"thinking_levels,omitzero"`
 		}
 		out := make([]item, len(items))
 		for i, model := range items {
-			out[i] = item{model, service.CatalogThinkingLevels(model.ID, group)}
+			out[i] = item{model, persistent[model.ID], service.CatalogThinkingLevels(model.ID, group)}
 		}
 		return out
 	case []claude.Model:

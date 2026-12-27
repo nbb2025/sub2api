@@ -713,6 +713,10 @@ export default {
         responsesWebsocketsV2PassthroughHint:
           'Automatic passthrough is currently enabled: it only affects HTTP passthrough and does not disable WS mode.',
         responsesMode: 'Responses API support',
+        syncPersistent: 'Sync Persistent support',
+        syncPersistentHint: 'Checks GPT-6.3 Astra on the saved upstream. Results last up to 24 hours. No model requests or whitelist changes.',
+        syncPersistentConfirmed: 'The upstream confirms Persistent support. Group limits and other routes still apply.',
+        syncPersistentUnavailable: 'The upstream did not confirm Persistent support. The option stays hidden.',
         responsesModeDesc:
           'Only applies to the OpenAI API Key text forwarding path. Auto follows probe results; force modes override probing.',
         responsesModeAuto: 'Auto',

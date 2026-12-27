@@ -53,6 +53,7 @@ type UpstreamModelMetadataSnapshot struct {
 }
 
 type UpstreamModelCatalog struct {
+	ResponsesModes       *OpenAIResponsesModes            `json:"responses_modes,omitempty"`
 	Models               []string                         `json:"models"`
 	Metadata             map[string]UpstreamModelMetadata `json:"metadata,omitempty"`
 	Warnings             []UpstreamModelSyncWarning       `json:"warnings,omitempty"`

@@ -7,8 +7,9 @@ import {
   setPlatformCatalog
 } from '@/constants/platformCatalog'
 
-const { updateAccountMock, checkMixedChannelRiskMock, previewUpstreamGroup, authIsSimpleMode } = vi.hoisted(() => ({
+const { updateAccountMock, syncResponsesModesMock, checkMixedChannelRiskMock, previewUpstreamGroup, authIsSimpleMode } = vi.hoisted(() => ({
   updateAccountMock: vi.fn(),
+  syncResponsesModesMock: vi.fn(),
   previewUpstreamGroup: vi.fn(),
   checkMixedChannelRiskMock: vi.fn(),
   authIsSimpleMode: { value: true }
@@ -34,6 +35,7 @@ vi.mock('@/api/admin', () => ({
   adminAPI: {
     accounts: {
       update: updateAccountMock,
+      syncResponsesModes: syncResponsesModesMock,
       previewUpstreamGroup,
       checkMixedChannelRisk: checkMixedChannelRiskMock
     },
@@ -1391,6 +1393,28 @@ describe('EditAccountModal', () => {
         'gpt-5.3-codex-spark': 'gpt-5.3-codex-spark-compact'
       }
     })
+  })
+
+  it('refreshes only saved provider evidence and leaves the account and whitelist unchanged', async () => {
+    const account = buildAccount()
+    account.credentials.base_url = 'https://relay.example/v1'
+    account.credentials.model_mapping = { 'gpt-6.3-astra': 'gpt-6.3-astra' }
+    updateAccountMock.mockClear()
+    syncResponsesModesMock.mockReset().mockResolvedValue({ model: 'gpt-6.3-astra', verified: true, persistent: true })
+    const wrapper = mountModal(account)
+    const selector = '[data-testid="sync-openai-persistent"]'
+    const oldModels = wrapper.get('[data-testid="model-whitelist-value"]').text()
+    expect(syncResponsesModesMock).not.toHaveBeenCalled()
+    await wrapper.get(selector).trigger('click')
+    await flushPromises()
+    expect(syncResponsesModesMock).toHaveBeenCalledTimes(1)
+    expect(syncResponsesModesMock).toHaveBeenCalledWith(account.id)
+    expect(updateAccountMock).not.toHaveBeenCalled()
+    expect(wrapper.get('[data-testid="model-whitelist-value"]').text()).toBe(oldModels)
+    await wrapper.get('[data-testid="openai-responses-mode-select"]').setValue('force_chat_completions')
+    expect(wrapper.find(selector).exists()).toBe(false)
+    expect(mountModal(buildAccount()).find(selector).exists()).toBe(false)
+    expect(mountModal(buildOpenAISetupTokenAccount()).find(selector).exists()).toBe(false)
   })
 
   it('submits OpenAI APIKey Responses support override mode', async () => {
