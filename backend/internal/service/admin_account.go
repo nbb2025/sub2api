@@ -279,6 +279,18 @@ func (s *adminServiceImpl) DuplicateAccount(ctx context.Context, id int64, actor
 	if err != nil {
 		return nil, fmt.Errorf("clone account extra configuration: %w", err)
 	}
+	duplicate, err := s.prepareAccountCopy(ctx, source, credentials, extra, operationID)
+	if err != nil {
+		return nil, err
+	}
+	// Reused credentials must be reviewed before sharing live traffic with the source.
+	duplicate.Schedulable = false
+	return s.persistAccountCopy(ctx, duplicate)
+}
+
+// prepareAccountCopy validates the configuration before any OAuth exchange. Callers
+// supply independent maps so the OAuth path never clones the source identity.
+func (s *adminServiceImpl) prepareAccountCopy(ctx context.Context, source *Account, credentials, extra map[string]any, operationID string) (*Account, error) {
 	if operationID != "" {
 		if extra == nil {
 			extra = make(map[string]any, 1)
@@ -340,8 +352,12 @@ func (s *adminServiceImpl) DuplicateAccount(ctx context.Context, id int64, actor
 	if err != nil {
 		return nil, err
 	}
-	// A copied credential must be reviewed before it can share live traffic with its source.
-	duplicate.Schedulable = false
+	duplicate.AccountGroups = groups
+	duplicate.GroupIDs = groupIDs
+	return duplicate, nil
+}
+
+func (s *adminServiceImpl) persistAccountCopy(ctx context.Context, duplicate *Account) (*Account, error) {
 	// B2-③ 保存期无价门禁：复制是创建路径的变体，产物与手工创建同样必须过门禁
 	// （评审收口）——否则不合规的存量账号可以被无限复制放大。用「将要创建的账号」
 	// 校验，credentials/extra 此时已是深拷贝后的最终形态。
@@ -351,14 +367,12 @@ func (s *adminServiceImpl) DuplicateAccount(ctx context.Context, id int64, actor
 	if s.accountDuplicateRepo == nil {
 		return nil, errors.New("account duplicate repository is not configured")
 	}
-	if err := s.accountDuplicateRepo.CreateWithAccountGroups(ctx, duplicate, groups); err != nil {
+	if err := s.accountDuplicateRepo.CreateWithAccountGroups(ctx, duplicate, duplicate.AccountGroups); err != nil {
 		return nil, fmt.Errorf("create duplicate account: %w", err)
 	}
-	for i := range groups {
-		groups[i].AccountID = duplicate.ID
+	for i := range duplicate.AccountGroups {
+		duplicate.AccountGroups[i].AccountID = duplicate.ID
 	}
-	duplicate.AccountGroups = groups
-	duplicate.GroupIDs = groupIDs
 	AfterAccountCommit(ctx, func(context.Context) {
 		s.invalidateOpenAIVideoOptInCache()
 	})
@@ -661,6 +675,11 @@ func (s *adminServiceImpl) CreateAccount(ctx context.Context, input *CreateAccou
 		}
 	}
 
+	s.scheduleNewAccountPrivacy(ctx, account)
+	return account, nil
+}
+
+func (s *adminServiceImpl) scheduleNewAccountPrivacy(ctx context.Context, account *Account) {
 	AfterAccountCommit(ctx, func(_ context.Context) {
 		s.invalidateOpenAIVideoOptInCache()
 		// OAuth 账号：创建后异步设置隐私。
@@ -688,8 +707,6 @@ func (s *adminServiceImpl) CreateAccount(ctx context.Context, input *CreateAccou
 			}
 		}
 	})
-
-	return account, nil
 }
 
 func (s *adminServiceImpl) UpdateAccount(ctx context.Context, id int64, input *UpdateAccountInput) (*Account, error) {

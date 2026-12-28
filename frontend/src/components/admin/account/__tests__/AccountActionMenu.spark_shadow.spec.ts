@@ -79,6 +79,28 @@ describe('AccountActionMenu — spark shadow 按钮可见性', () => {
     wrapper.unmount()
   })
 
+  it.each(['openai', 'anthropic', 'gemini', 'antigravity', 'grok'])('%s OAuth 可以复制配置，凭据不走普通复制路径', async (platform) => {
+    const account = makeAccount({ platform })
+    const wrapper = mount(AccountActionMenu, { props: { show: true, account, anchorRect } })
+    const button = getBodyButtons().find(b => b.textContent?.includes('admin.accounts.copyOAuth.title'))
+    expect(button).toBeDefined()
+    button!.click()
+    await wrapper.vm.$nextTick()
+    expect(wrapper.emitted('copy-oauth')?.[0]).toEqual([account])
+    expect(wrapper.emitted('duplicate')).toBeUndefined()
+    expect(wrapper.emitted('close')).toHaveLength(1)
+    wrapper.unmount()
+  })
+
+  it.each([
+    { type: 'apikey' as const }, { type: 'setup-token' as const },
+    { parent_account_id: 42 }, { platform: 'unknown' }
+  ])('不支持的账号隐藏 OAuth 配置复制入口 %o', (overrides) => {
+    const wrapper = mount(AccountActionMenu, { props: { show: true, account: makeAccount(overrides), anchorRect } })
+    expect(getBodyText()).not.toContain('admin.accounts.copyOAuth.title')
+    wrapper.unmount()
+  })
+
   it('点击「复制账号」触发 duplicate 事件并携带 account', async () => {
     const account = makeAccount({ platform: 'anthropic', type: 'apikey', parent_account_id: null })
     const wrapper = mount(AccountActionMenu, {

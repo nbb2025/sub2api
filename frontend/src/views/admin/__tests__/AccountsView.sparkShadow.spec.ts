@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { flushPromises, mount } from '@vue/test-utils'
 
 import AccountsView from '../AccountsView.vue'
+import CopyOAuthAccountModal from '@/components/admin/account/CopyOAuthAccountModal.vue'
 import AccountActionMenu from '@/components/admin/account/AccountActionMenu.vue'
 import PlatformTypeBadge from '@/components/common/PlatformTypeBadge.vue'
 import ConfirmDialog from '@/components/common/ConfirmDialog.vue'
@@ -81,6 +82,7 @@ const mountView = () =>
         AccountTableFilters: { template: '<div></div>' },
         AccountBulkActionsBar: true,
         AccountActionMenu: true,
+        CopyOAuthAccountModal: true,
         ImportDataModal: true,
         ReAuthAccountModal: true,
         AccountTestModal: true,
@@ -121,6 +123,26 @@ describe('admin AccountsView — 外审 F2:spark 影子创建接线', () => {
 
   afterEach(() => {
     vi.unstubAllGlobals()
+  })
+
+  it('从更多菜单打开 OAuth 复制弹窗，创建后刷新账号和代理并在关闭时销毁弹窗', async () => {
+    const wrapper = mountView()
+    await flushPromises()
+    const source = { id: 42, name: 'source', platform: 'openai', type: 'oauth' }
+    wrapper.findComponent(AccountActionMenu).vm.$emit('copy-oauth', source)
+    await flushPromises()
+    const modal = wrapper.getComponent(CopyOAuthAccountModal)
+    expect(modal.props('account')).toEqual(source)
+    expect(duplicateAccount).not.toHaveBeenCalled()
+    const listCalls = listAccounts.mock.calls.length
+    const proxyCalls = getAllProxies.mock.calls.length
+    modal.vm.$emit('created')
+    modal.vm.$emit('close')
+    await flushPromises()
+    expect(listAccounts.mock.calls.length).toBeGreaterThan(listCalls)
+    expect(getAllProxies.mock.calls.length).toBeGreaterThan(proxyCalls)
+    expect(wrapper.findComponent(CopyOAuthAccountModal).exists()).toBe(false)
+    wrapper.unmount()
   })
 
   it('AccountActionMenu 的 duplicate 事件一键复制账号并刷新列表', async () => {

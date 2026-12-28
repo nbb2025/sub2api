@@ -89,6 +89,8 @@ type AdminService interface {
 	// DuplicateAccount creates an independent account from an existing account's configuration.
 	// First-class runtime columns are intentionally reset by the normal account creation path.
 	DuplicateAccount(ctx context.Context, id int64, actorScope, operationKey string) (*Account, error)
+	// CopyOAuthAccount creates an independent account using a new refresh token.
+	CopyOAuthAccount(ctx context.Context, id int64, input OAuthAccountCopyInput) (*Account, error)
 	// RecoverDuplicateAccount returns a previously committed duplicate for an ambiguous retry.
 	// It never creates an account.
 	RecoverDuplicateAccount(ctx context.Context, id int64, actorScope, operationKey string) (*Account, error)
@@ -708,6 +710,7 @@ type adminServiceImpl struct {
 	emptyGroupDeleteRepo EmptyGroupDeleteRepository
 	accountRepo          AccountRepository
 	accountDuplicateRepo AccountDuplicateRepository
+	oauthTokenChecker    OAuthRefreshTokenChecker
 	accountBillingRepo   AccountBillingSettingsRepository
 	proxyRepo            ProxyRepository
 	apiKeyRepo           APIKeyRepository
@@ -800,6 +803,7 @@ func NewAdminService(
 		emptyGroupDeleteRepo: groupRepo,
 		accountRepo:          accountRepo,
 		accountDuplicateRepo: accountRepo,
+		oauthTokenChecker:    accountRepo,
 		accountBillingRepo:   accountRepo,
 		proxyRepo:            proxyRepo,
 		apiKeyRepo:           apiKeyRepo,

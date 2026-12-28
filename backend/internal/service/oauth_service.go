@@ -298,14 +298,22 @@ func (s *OAuthService) RefreshToken(ctx context.Context, refreshToken string, pr
 		return nil, err
 	}
 
-	return &TokenInfo{
+	info := &TokenInfo{
 		AccessToken:  tokenResp.AccessToken,
 		TokenType:    tokenResp.TokenType,
 		ExpiresIn:    tokenResp.ExpiresIn,
 		ExpiresAt:    time.Now().Unix() + tokenResp.ExpiresIn,
 		RefreshToken: tokenResp.RefreshToken,
 		Scope:        tokenResp.Scope,
-	}, nil
+	}
+	if tokenResp.Organization != nil {
+		info.OrgUUID = tokenResp.Organization.UUID
+	}
+	if tokenResp.Account != nil {
+		info.AccountUUID = tokenResp.Account.UUID
+		info.EmailAddress = tokenResp.Account.EmailAddress
+	}
+	return info, nil
 }
 
 // RefreshAccountToken refreshes token for an account

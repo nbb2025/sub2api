@@ -738,6 +738,12 @@ func isNonRetryableGeminiOAuthError(err error) bool {
 }
 
 func (s *GeminiOAuthService) RefreshAccountToken(ctx context.Context, account *Account) (*GeminiTokenInfo, error) {
+	return s.RefreshAccountTokenWithProxy(ctx, account, "")
+}
+
+// RefreshAccountTokenWithProxy accepts a proxy already resolved by the caller.
+// A failed second lookup must not send an imported refresh token directly.
+func (s *GeminiOAuthService) RefreshAccountTokenWithProxy(ctx context.Context, account *Account, proxyURL string) (*GeminiTokenInfo, error) {
 	if account.Platform != PlatformGemini || account.Type != AccountTypeOAuth {
 		return nil, fmt.Errorf("account is not a Gemini OAuth account")
 	}
@@ -753,8 +759,7 @@ func (s *GeminiOAuthService) RefreshAccountToken(ctx context.Context, account *A
 		oauthType = "code_assist"
 	}
 
-	var proxyURL string
-	if account.ProxyID != nil {
+	if proxyURL == "" && account.ProxyID != nil {
 		proxy, err := s.proxyRepo.GetByID(ctx, *account.ProxyID)
 		if err == nil && proxy != nil {
 			proxyURL = proxy.URL()

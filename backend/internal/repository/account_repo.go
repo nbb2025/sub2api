@@ -383,6 +383,15 @@ func (r *accountRepository) ExistsByID(ctx context.Context, id int64) (bool, err
 	return exists, nil
 }
 
+// Check before exchange: using a live account's RT can rotate and invalidate it.
+func (r *accountRepository) OAuthRefreshTokenInUse(ctx context.Context, platform, refreshToken string) (bool, error) {
+	return r.client.Account.Query().
+		Where(dbaccount.DeletedAtIsNil(), dbaccount.PlatformEQ(platform), dbaccount.TypeEQ(service.AccountTypeOAuth)).
+		Where(func(s *entsql.Selector) {
+			s.Where(sqljson.ValueEQ(dbaccount.FieldCredentials, refreshToken, sqljson.Path("refresh_token")))
+		}).Exist(ctx)
+}
+
 func (r *accountRepository) GetByCRSAccountID(ctx context.Context, crsAccountID string) (*service.Account, error) {
 	if crsAccountID == "" {
 		return nil, nil
