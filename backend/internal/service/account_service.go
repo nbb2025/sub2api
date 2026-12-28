@@ -130,6 +130,11 @@ type AccountRepository interface {
 	ListShadowsByParent(ctx context.Context, parentID int64) ([]*Account, error)
 }
 
+// OAuthRefreshTokenChecker checks token ownership without loading other accounts' credentials.
+type OAuthRefreshTokenChecker interface {
+	OAuthRefreshTokenInUse(ctx context.Context, platform, refreshToken string) (bool, error)
+}
+
 type AccountDuplicateRepository interface {
 	// CreateWithAccountGroups atomically persists an account, its exact group priorities,
 	// and the scheduler outbox event for the new routing snapshot.
@@ -153,6 +158,7 @@ type AccountBillingSettingsRepository interface {
 type AdminAccountRepository interface {
 	AccountRepository
 	AccountDuplicateRepository
+	OAuthRefreshTokenChecker
 	AccountBillingSettingsRepository
 }
 

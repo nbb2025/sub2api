@@ -71,3 +71,65 @@ func TestCreateWithAccountGroupsPersistsPausedCopyAtomically(t *testing.T) {
 	require.Zero(t, groupCount)
 	require.Zero(t, failedOutboxCount)
 }
+
+func TestCopyOAuthAccountWithGroupsAndTokenOwnership(t *testing.T) {
+	ctx := context.Background()
+	client := testEntClient(t)
+	repo := NewAdminAccountRepository(client, integrationDB, nil)
+	admin := service.NewAdminService(nil, nil, nil, repo, nil, nil, nil, nil, nil, nil, nil, nil, nil, client, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
+	name := fmt.Sprintf("oauth-copy-%d", time.Now().UnixNano())
+	group, err := client.Group.Create().SetName(name).SetPlatform(service.PlatformOpenAI).Save(ctx)
+	require.NoError(t, err)
+	source := &service.Account{
+		Name: name, Platform: service.PlatformOpenAI, Type: service.AccountTypeOAuth,
+		Status: service.StatusActive, Schedulable: true, Concurrency: 7, Priority: 8,
+		Credentials: map[string]any{"refresh_token": name, "model_mapping": map[string]any{"alias": "upstream"}},
+		Extra:       map[string]any{"codex_5h_used_percent": 100, "codex_request_compression": true},
+	}
+	var copiedID int64
+	t.Cleanup(func() {
+		for _, id := range []int64{copiedID, source.ID} {
+			_, _ = integrationDB.ExecContext(ctx, "DELETE FROM scheduler_outbox WHERE account_id = $1", id)
+			_, _ = integrationDB.ExecContext(ctx, "DELETE FROM account_groups WHERE account_id = $1", id)
+			_, _ = integrationDB.ExecContext(ctx, "DELETE FROM accounts WHERE id = $1", id)
+		}
+		_, _ = integrationDB.ExecContext(ctx, "DELETE FROM groups WHERE id = $1", group.ID)
+	})
+	require.NoError(t, repo.CreateWithAccountGroups(ctx, source, []service.AccountGroup{{GroupID: group.ID, Priority: 71}}))
+
+	used, err := repo.OAuthRefreshTokenInUse(ctx, service.PlatformOpenAI, name)
+	require.NoError(t, err)
+	require.True(t, used)
+	used, err = repo.OAuthRefreshTokenInUse(ctx, service.PlatformGemini, name)
+	require.NoError(t, err)
+	require.False(t, used)
+
+	calls := 0
+	input := service.OAuthAccountCopyInput{ActorScope: "admin:1", OperationKey: name, RefreshToken: name + "-new",
+		Exchange: func(context.Context, *service.Account) (map[string]any, map[string]any, error) {
+			calls++
+			return map[string]any{"access_token": "test", "refresh_token": name + "-rotated"}, nil, nil
+		}}
+	created, err := admin.CopyOAuthAccount(ctx, source.ID, input)
+	require.NoError(t, err)
+	copiedID = created.ID
+	require.NotEqual(t, source.ID, copiedID)
+
+	saved, err := repo.GetByID(ctx, copiedID)
+	require.NoError(t, err)
+	require.True(t, saved.Schedulable)
+	require.Equal(t, name+"-rotated", saved.GetCredential("refresh_token"))
+	require.Equal(t, source.Credentials["model_mapping"], saved.Credentials["model_mapping"])
+	require.Equal(t, true, saved.Extra["codex_request_compression"])
+	require.NotContains(t, saved.Extra, "codex_5h_used_percent")
+	require.Len(t, saved.AccountGroups, 1)
+	require.Equal(t, group.ID, saved.AccountGroups[0].GroupID)
+	require.Equal(t, 71, saved.AccountGroups[0].Priority)
+	recovered, err := admin.CopyOAuthAccount(ctx, source.ID, input)
+	require.NoError(t, err)
+	require.Equal(t, copiedID, recovered.ID)
+	require.Equal(t, 1, calls)
+	original, err := repo.GetByID(ctx, source.ID)
+	require.NoError(t, err)
+	require.Equal(t, name, original.GetCredential("refresh_token"))
+}

@@ -224,3 +224,7 @@ func TestAuditRecordsEveryMCPOAuthReadWithGrant(t *testing.T) {
 	require.Equal(t, "grant-1", logs[0].Extra["mcp_grant_id"])
 	require.Equal(t, "admin_list_users", logs[0].Extra["mcp_tool"])
 }
+
+func TestCopyOAuthAccountOmitsRefreshTokenAuditBody(t *testing.T) {
+	require.Contains(t, auditBodyOmittedRoutes, "POST /api/v1/admin/accounts/:id/copy-oauth")
+}

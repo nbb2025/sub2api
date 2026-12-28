@@ -8,7 +8,7 @@ vi.mock('@/api/client', () => ({
   apiClient: { post }
 }))
 
-import { duplicate } from '@/api/admin/accounts'
+import { copyOAuth, duplicate } from '@/api/admin/accounts'
 
 describe('admin account duplicate API', () => {
   beforeEach(() => {
@@ -16,6 +16,12 @@ describe('admin account duplicate API', () => {
     post.mockReset()
     post.mockResolvedValue({ data: { id: 43, name: 'primary (Copy)' } })
     vi.spyOn(globalThis.crypto, 'randomUUID').mockReturnValue('11111111-1111-4111-8111-111111111111')
+  })
+
+  it('submits just the new RT to the scoped OAuth copy endpoint without browser storage', async () => {
+    await copyOAuth(42, 'new-rt')
+    expect(post).toHaveBeenCalledWith('/admin/accounts/42/copy-oauth', { refresh_token: 'new-rt' }, { timeout: 130_000 })
+    expect(sessionStorage.length).toBe(0)
   })
 
   it('sends a stable idempotency key with the duplicate request', async () => {

@@ -43,6 +43,16 @@ func executeAdminIdempotentWithTimeout(
 	executionTimeout time.Duration,
 	execute func(context.Context) (any, error),
 ) (*service.IdempotencyExecuteResult, error) {
+	return executeAdminIdempotentWithKey(c, scope, c.GetHeader("Idempotency-Key"), payload, ttl, executionTimeout, execute)
+}
+
+func executeAdminIdempotentWithKey(
+	c *gin.Context,
+	scope, key string,
+	payload any,
+	ttl, executionTimeout time.Duration,
+	execute func(context.Context) (any, error),
+) (*service.IdempotencyExecuteResult, error) {
 	coordinator := service.DefaultIdempotencyCoordinator()
 	if coordinator == nil {
 		ctx := c.Request.Context()
@@ -63,7 +73,7 @@ func executeAdminIdempotentWithTimeout(
 		ActorScope:       adminActorScope(c),
 		Method:           c.Request.Method,
 		Route:            c.FullPath(),
-		IdempotencyKey:   c.GetHeader("Idempotency-Key"),
+		IdempotencyKey:   key,
 		Payload:          payload,
 		RequireKey:       true,
 		TTL:              ttl,

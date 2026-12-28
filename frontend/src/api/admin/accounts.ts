@@ -233,6 +233,17 @@ export async function duplicate(id: number): Promise<Account> {
   return data
 }
 
+// Keep credentials on the server after exchange. A batch is submitted one RT
+// at a time so that retries and progress tracking work per account.
+export async function copyOAuth(id: number, refreshToken: string): Promise<Pick<Account, 'id' | 'name'>> {
+  const { data } = await apiClient.post<Pick<Account, 'id' | 'name'>>(
+    `/admin/accounts/${id}/copy-oauth`,
+    { refresh_token: refreshToken },
+    { timeout: 130_000 }
+  )
+  return data
+}
+
 /**
  * Update account
  * @param id - Account ID
@@ -1167,6 +1178,7 @@ export const accountsAPI = {
   getById,
   create,
   duplicate,
+  copyOAuth,
   update,
   getGrokMediaEligibility,
   updateGrokMediaEligibility,

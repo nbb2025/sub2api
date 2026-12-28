@@ -1886,6 +1886,10 @@ func (s *stubAccountRepo) Create(ctx context.Context, account *service.Account) 
 	return errors.New("not implemented")
 }
 
+func (s *stubAccountRepo) OAuthRefreshTokenInUse(context.Context, string, string) (bool, error) {
+	return false, errors.New("not implemented")
+}
+
 func (s *stubAccountRepo) CreateWithAccountGroups(ctx context.Context, account *service.Account, groups []service.AccountGroup) error {
 	return errors.New("not implemented")
 }

@@ -531,6 +531,10 @@ func (s *stubAdminService) DuplicateAccount(ctx context.Context, id int64, actor
 	return &account, nil
 }
 
+func (s *stubAdminService) CopyOAuthAccount(context.Context, int64, service.OAuthAccountCopyInput) (*service.Account, error) {
+	return nil, service.ErrAccountNotFound
+}
+
 func (s *stubAdminService) RecoverDuplicateAccount(ctx context.Context, id int64, actorScope, operationKey string) (*service.Account, error) {
 	return nil, nil
 }

@@ -231,6 +231,11 @@ func (s *AntigravityOAuthService) ValidateRefreshToken(ctx context.Context, refr
 		}
 	}
 
+	return s.ValidateRefreshTokenWithProxy(ctx, refreshToken, proxyURL)
+}
+
+// ValidateRefreshTokenWithProxy uses the proxy resolved during account preflight.
+func (s *AntigravityOAuthService) ValidateRefreshTokenWithProxy(ctx context.Context, refreshToken, proxyURL string) (*AntigravityTokenInfo, error) {
 	// 刷新 token
 	tokenInfo, err := s.RefreshToken(ctx, refreshToken, proxyURL)
 	if err != nil {
