@@ -1137,6 +1137,9 @@
               >
                 <div class="min-w-0 pb-1 font-mono text-xs text-gray-700 dark:text-gray-300">
                   {{ family.label }}
+                  <span v-if="createForm.platform === 'video-lt' && isHFsyVideoLegacy(family.key)" class="ml-1 font-sans text-gray-500">
+                    {{ t('hfsyapi.legacy') }}
+                  </span>
                 </div>
                 <label
                   v-for="resolution in videoModelPriceResolutions(createForm.platform, family.key)"
@@ -1144,7 +1147,7 @@
                   class="block"
                 >
                   <span class="mb-1 block text-xs text-gray-500 dark:text-gray-400">
-                    {{ resolution.label }} ({{ isHFsyVideoPerRequest(family.key) ? '$/request' : '$/s' }})
+                    {{ resolution.label }} ({{ createForm.platform === 'video-lt' ? t(isHFsyVideoPerRequest(family.key) ? 'hfsyapi.pricePerRequest' : 'hfsyapi.pricePerSecond') : '$/s' }})
                   </span>
                   <input
                     v-model.number="createForm.video_model_prices[family.key][resolution.key]"
@@ -2744,6 +2747,9 @@
               >
                 <div class="min-w-0 pb-1 font-mono text-xs text-gray-700 dark:text-gray-300">
                   {{ family.label }}
+                  <span v-if="editForm.platform === 'video-lt' && isHFsyVideoLegacy(family.key)" class="ml-1 font-sans text-gray-500">
+                    {{ t('hfsyapi.legacy') }}
+                  </span>
                 </div>
                 <label
                   v-for="resolution in videoModelPriceResolutions(editForm.platform, family.key)"
@@ -2751,7 +2757,7 @@
                   class="block"
                 >
                   <span class="mb-1 block text-xs text-gray-500 dark:text-gray-400">
-                    {{ resolution.label }} ({{ isHFsyVideoPerRequest(family.key) ? '$/request' : '$/s' }})
+                    {{ resolution.label }} ({{ editForm.platform === 'video-lt' ? t(isHFsyVideoPerRequest(family.key) ? 'hfsyapi.pricePerRequest' : 'hfsyapi.pricePerSecond') : '$/s' }})
                   </span>
                   <input
                     v-model.number="editForm.video_model_prices[family.key][resolution.key]"
@@ -4248,7 +4254,7 @@ import ConfirmDialog from "@/components/common/ConfirmDialog.vue";
 import EmptyState from "@/components/common/EmptyState.vue";
 import Select from "@/components/common/Select.vue";
 import PlatformIcon from "@/components/common/PlatformIcon.vue";
-import { isHFsyVideoPerRequest } from "@/constants/hfsyVideoModels";
+import { isHFsyVideoLegacy, isHFsyVideoPerRequest } from "@/constants/hfsyVideoModels";
 import { platformLabel } from "@/utils/platformColors";
 import Icon from "@/components/icons/Icon.vue";
 import GroupI18nField from "@/components/admin/group/GroupI18nField.vue";

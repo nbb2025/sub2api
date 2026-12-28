@@ -499,7 +499,7 @@ func TestFetchHFsyUpstreamModelsOnlyImportsSupportedIDs(t *testing.T) {
 		Body: io.NopCloser(strings.NewReader(`{"data":[
 			{"id":"wan-3.0-480"},{"id":"happywan-1080-fixed-nv"},{"id":"muse-video-2.0-extend"},{"id":"kling-4.5-480"},
 			{"id":"sd-2.6-4k"},{"id":"sd-2.6-flash-720-fixed"},{"id":"sd-2.6-flash-720-fixed"},{"id":"sd-2.5-720"},
-			{"id":"sd-2.6-4k-nv"},{"id":"sd-2.5-480-draft"},{"id":"sd-2.5-1080-final"},{"id":"unrelated"}
+			{"id":"sd-2-vip-480"},{"id":"sd-2.5-4k"},{"id":"sd-2.6-4k-nv"},{"id":"sd-2.5-480-draft"},{"id":"sd-2.5-1080-final"},{"id":"unrelated"}
 		]}`)),
 	}}
 	svc := &AccountTestService{httpUpstream: upstream, cfg: upstreamModelSyncTestConfig()}

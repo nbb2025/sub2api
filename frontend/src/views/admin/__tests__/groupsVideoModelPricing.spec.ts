@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 
-import { isHFsyVideoPerRequest } from '@/constants/hfsyVideoModels'
+import { hfsyDefaultVideoModels, isHFsyVideoLegacy, isHFsyVideoPerRequest } from '@/constants/hfsyVideoModels'
 import {
   createVideoModelPricesForm,
   serializeVideoModelPrices,
@@ -9,6 +9,16 @@ import {
 } from '../groupsVideoModelPricing'
 
 describe('Grok video model pricing form', () => {
+  it('keeps compatibility tariffs editable without preselecting them in a new account', () => {
+    const listed = hfsyDefaultVideoModels.map(({ id }) => id)
+    expect(listed).toHaveLength(32)
+    expect(listed).toContain('minimax-h3')
+    expect(listed).toContain('sd-2-mini-480')
+    const form = createVideoModelPricesForm(undefined, 'video-lt')
+    const archived = Object.keys(form).filter(isHFsyVideoLegacy)
+    expect(archived).toHaveLength(8)
+    for (const model of archived) expect(listed).not.toContain(model)
+  })
   it('edits and serializes HFsy 4K and fixed task tariffs', () => {
     const form = createVideoModelPricesForm(undefined, 'video-lt')
     expect(videoModelPriceResolutions('video-lt', 'sd-2.5-4k')).toEqual([{ key: '4k', label: '4K' }])

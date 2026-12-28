@@ -1452,14 +1452,43 @@ func (h *GatewayHandler) Models(c *gin.Context) {
 
 	filter := h.gatewayService.ChannelModelFilter(ctx, groupID)
 	if platform == service.PlatformComposite {
-		models := h.compositeAvailableModels(c.Request.Context(), groupID, "", true)
+		models, hasVideo := h.compositeAvailableModels(c.Request.Context(), groupID, "", true)
 		if len(models) == 0 {
 			models = defaultModelIDsForPlatform(platform)
 		}
 		if apiKey != nil && apiKey.Group != nil && apiKey.Group.ModelAllowlistEnabled() {
 			models = apiKey.Group.ModelAllowlist.FilterForListing(models)
 		}
-		writeModelsList(c, platform, filter.FilterIDs(models))
+		models = filter.FilterIDs(models)
+		if hasVideo {
+			profiles := h.gatewayService.CompositeVideoLTProfiles(ctx, groupID, models)
+			if len(profiles) > 0 {
+				writeCompositeMediaModels(c, apiKey, models, profiles)
+				return
+			}
+		}
+		writeModelsList(c, platform, models)
+		return
+	}
+
+	if platform == service.PlatformHFsyAPI {
+		ids, capabilities, err := h.gatewayService.VideoLTCatalog(ctx, groupID)
+		if err != nil {
+			// A transient catalog failure must not replace a curated list with
+			// every default model during the next synchronization.
+			c.JSON(http.StatusServiceUnavailable, gin.H{"error": gin.H{"type": "api_error", "message": "Video model catalog temporarily unavailable"}})
+			return
+		}
+		if apiKey != nil && apiKey.Group != nil && apiKey.Group.ModelAllowlistEnabled() {
+			ids = apiKey.Group.ModelAllowlist.FilterForListing(ids)
+		}
+		items := make([]gin.H, 0, len(ids))
+		for _, id := range filter.FilterIDs(ids) {
+			if profile, ok := capabilities[id]; ok {
+				items = append(items, gin.H{"id": id, "object": "model", "owned_by": platform, "video_capabilities": profile})
+			}
+		}
+		writeModelsListResponse(c, items)
 		return
 	}
 
@@ -1512,10 +1541,6 @@ func (h *GatewayHandler) Models(c *gin.Context) {
 	}
 	if platform == service.PlatformBailian {
 		writeModelsList(c, platform, service.BailianVideoModelIDs())
-		return
-	}
-	if platform == service.PlatformHFsyAPI {
-		writeModelsList(c, platform, filter.FilterIDs(service.HFsyVideoModelIDs()))
 		return
 	}
 	if platform == service.PlatformTypeSafe {
@@ -1598,7 +1623,7 @@ func (h *GatewayHandler) codexModelIDsForGroup(ctx context.Context, group *servi
 		platform = group.Platform
 	}
 	if platform == service.PlatformComposite {
-		availableModels := h.compositeAvailableModels(ctx, groupID, service.CompositeRouteEndpointResponses, false)
+		availableModels, _ := h.compositeAvailableModels(ctx, groupID, service.CompositeRouteEndpointResponses, false)
 		fallbackModels := defaultCodexModelIDsForPlatform(service.PlatformComposite)
 		models := availableModels
 		if len(models) == 0 {
@@ -1618,7 +1643,7 @@ func (h *GatewayHandler) codexModelIDsForGroup(ctx context.Context, group *servi
 	if group.ModelAllowlistEnabled() {
 		return group.ModelAllowlist.FilterForListing(modelListingSource(platform, availableModels, fallbackModels))
 	}
-	if len(availableModels) > 0 {
+	if len(availableModels) > 0 || authoritativeModelList(platform, availableModels) {
 		return availableModels
 	}
 	return fallbackModels
@@ -1627,9 +1652,9 @@ func (h *GatewayHandler) codexModelIDsForGroup(ctx context.Context, group *servi
 // compositeAvailableModels lists the models the composite group can serve.
 // includeSystemOne adds TypeSafe models, which only work through /v1/systemone;
 // LLM client catalogs (Codex) must exclude them.
-func (h *GatewayHandler) compositeAvailableModels(ctx context.Context, groupID *int64, endpoint string, includeSystemOne bool) []string {
+func (h *GatewayHandler) compositeAvailableModels(ctx context.Context, groupID *int64, endpoint string, includeSystemOne bool) ([]string, bool) {
 	if h == nil || h.gatewayService == nil {
-		return nil
+		return nil, false
 	}
 	seen := make(map[string]struct{})
 	models := make([]string, 0)
@@ -1639,7 +1664,7 @@ func (h *GatewayHandler) compositeAvailableModels(ctx context.Context, groupID *
 			continue
 		}
 		platformModels := h.gatewayService.GetCompositePlatformModels(ctx, groupID, platform)
-		if len(platformModels) == 0 && (platform != service.PlatformOpenAI || platformModels == nil) {
+		if len(platformModels) == 0 && !authoritativeModelList(platform, platformModels) {
 			// CN 供应商没有静态默认模型列表（defaultModelIDsForPlatform 的
 			// default 分支是 Claude 列表），composite 下只暴露账号映射键。
 			if _, ok := schedulablePlatforms[platform]; ok && !service.IsMultiProtocolAPIKeyProvider(platform) {
@@ -1668,7 +1693,32 @@ func (h *GatewayHandler) compositeAvailableModels(ctx context.Context, groupID *
 			}
 		}
 	}
-	return models
+	_, hasVideo := schedulablePlatforms[service.PlatformHFsyAPI]
+	return models, hasVideo
+}
+
+func writeCompositeMediaModels(c *gin.Context, key *service.APIKey, ids []string, profiles map[string]service.VideoLTCapabilities) {
+	type entry struct {
+		claude.Model
+		ThinkingLevels []string                     `json:"thinking_levels,omitzero"`
+		OwnedBy        string                       `json:"owned_by,omitempty"`
+		Video          *service.VideoLTCapabilities `json:"video_capabilities,omitempty"`
+	}
+	var group *service.Group
+	if key != nil {
+		group = key.Group
+	}
+	items := make([]entry, 0, len(ids))
+	for _, id := range ids {
+		item := entry{Model: claude.Model{ID: id, Type: "model", DisplayName: id, CreatedAt: "2024-01-01T00:00:00Z"}}
+		if v, ok := profiles[id]; ok {
+			item.OwnedBy, item.Video = service.PlatformHFsyAPI, &v
+		} else {
+			item.ThinkingLevels = service.CatalogThinkingLevels(id, group)
+		}
+		items = append(items, item)
+	}
+	writeModelsListResponse(c, items)
 }
 
 func writeModelsList(c *gin.Context, platform string, modelIDs []string) {
@@ -1783,8 +1833,12 @@ func writeOpenAIModelsList(c *gin.Context, modelIDs []string, persistent map[str
 // modelListingSource 汇总模型列表过滤的候选来源：账号映射键（availableModels）
 // 与平台默认列表（fallbackModels）。账号映射为空时回落默认列表；Anthropic
 // 平台两者取并集，其余平台以账号映射键为准。
+func authoritativeModelList(platform string, models []string) bool {
+	return (platform == service.PlatformOpenAI || platform == service.PlatformHFsyAPI) && models != nil
+}
+
 func modelListingSource(platform string, availableModels, fallbackModels []string) []string {
-	if platform == service.PlatformOpenAI && availableModels != nil {
+	if authoritativeModelList(platform, availableModels) {
 		return availableModels
 	}
 	if len(availableModels) == 0 {

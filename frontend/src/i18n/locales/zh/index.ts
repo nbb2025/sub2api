@@ -14,8 +14,11 @@ export default {
     perSecond: '按秒（视频）',
     outputSeconds: '提交时长',
     baseUrlHint: '默认使用 https://www.hfsyapi.cn。连接测试只读取模型列表。',
-    billingHint: '按型号设置美元单价。带 fixed 的型号和 MiniMax H3 按成功任务计费，其余按提交的输出时长计费。',
-    modelPricesHint: '请按标注填写 USD/次或 USD/秒。上游人民币报价需要先换算成美元。',
+    billingHint: '按型号设置站内余额单价。带 fixed 的型号和 MiniMax H3 按成功任务计费，其余按提交的输出时长计费。',
+    modelPricesHint: '按本站余额单位填写零售价。系统不会自动换汇。兼容型号可保留原价供已有调用使用。',
+    pricePerRequest: '余额/次',
+    pricePerSecond: '余额/秒',
+    legacy: '兼容型号',
     modeHint: '提交时锁定价格和倍率，任务成功后自动结算。',
   },
   bailian: {

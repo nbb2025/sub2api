@@ -34,6 +34,14 @@ func TestReferenceUploadRulesUseMappedModels(t *testing.T) {
 	} {
 		rules, err := referenceUploadRules(tc.accounts, tc.platform, "public-video")
 		require.NoError(t, err)
+		if tc.platform == PlatformHFsyAPI {
+			require.Len(t, rules.VideoCapabilities, len(tc.profiles))
+			for i, profile := range rules.VideoCapabilities {
+				require.Equal(t, tc.profiles[i], profile.Family)
+				require.Equal(t, hfsyVideoModels[tc.accounts[i].GetMappedModel("public-video")].capabilities(), profile)
+			}
+			rules.VideoCapabilities = nil
+		}
 		require.Equal(t, VideoReferenceUploadRules{Platform: tc.platform, MaxImageBytes: tc.imageBytes, VideoAllowed: tc.allowsVideo, MediaProfiles: tc.profiles}, rules)
 	}
 	_, err := referenceUploadRules([]Account{seedance}, PlatformHFsyAPI, "undeclared")

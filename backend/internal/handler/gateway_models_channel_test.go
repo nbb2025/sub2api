@@ -422,3 +422,62 @@ func TestGatewayModelsCompositeEdgeCases(t *testing.T) {
 		require.Equal(t, []string{"claude-sonnet-4-6"}, modelIDsForTest(mixedResp.Data))
 	})
 }
+
+func TestHFsyCuratedCatalogKeepsMappedLegacyRequests(t *testing.T) {
+	const groupID int64 = 46
+	const platform = service.PlatformHFsyAPI
+	const old = "sd-2-fast-720"
+	const live = "sd-2.6-flash-720"
+	defaults := service.HFsyVideoModelIDs()
+	require.Len(t, defaults, 32)
+	for _, id := range []string{"sd-2-vip", "sd-2-fast-480", old, "sd-2-vip-480", "sd-2-vip-720", "sd-2-vip-1080", "sd-2-vip-4k", "sd-2.5-4k"} {
+		require.NotContains(t, defaults, id)
+	}
+	require.Contains(t, defaults, "minimax-h3")
+	require.Contains(t, defaults, "sd-2-mini-720")
+	account := func(id int64, mapping map[string]any, hidden any) service.Account {
+		return service.Account{ID: id, Platform: platform, Type: service.AccountTypeAPIKey,
+			Credentials: map[string]any{"model_mapping": mapping}, Extra: map[string]any{"video_lt_hidden_models": hidden}}
+	}
+	mapped := account(1, map[string]any{live: live, old: old, "custom": old}, []any{old})
+	require.True(t, mapped.IsModelSupported(old))
+	require.Equal(t, old, mapped.GetMappedModel("custom"))
+	for _, tc := range []struct {
+		name     string
+		accounts []service.Account
+		want     []string
+	}{
+		{"hidden public ID leaves aliases intact", []service.Account{mapped}, []string{"custom", live}},
+		{"another account still lists it", []service.Account{mapped, account(2, map[string]any{old: old}, nil)}, []string{"custom", live, old}},
+		{"fully hidden must stay empty", []service.Account{account(1, map[string]any{old: old}, []string{old})}, []string{}},
+		{"unmapped exclusions", []service.Account{account(1, nil, defaults)}, []string{}},
+		{"default", nil, defaults},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			repo := &gatewayModelsAccountRepoStub{byGroup: map[int64][]service.Account{groupID: tc.accounts}}
+			h := newGatewayModelsHandlerForTest(repo)
+			for _, allow := range []bool{false, true} {
+				group := &service.Group{ID: groupID, Platform: platform, ModelAllowlist: service.GroupModelAllowlist{Enabled: allow, Models: []string{"*"}}}
+				for _, codex := range []bool{false, true} {
+					rec := httptest.NewRecorder()
+					c, _ := gin.CreateTestContext(rec)
+					c.Request = httptest.NewRequest(http.MethodGet, "/v1/models", nil)
+					c.Set(string(middleware.ContextKeyAPIKey), &service.APIKey{Group: group})
+					if codex {
+						h.CodexModels(c)
+						var got codexModelsResponseForTest
+						require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &got))
+						require.ElementsMatch(t, tc.want, codexModelSlugsForTest(got.Models))
+					} else {
+						h.Models(c)
+						var got gatewayModelsResponseForTest
+						require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &got))
+						require.NotNil(t, got.Data)
+						require.ElementsMatch(t, tc.want, modelIDsForTest(got.Data))
+					}
+					require.Equal(t, http.StatusOK, rec.Code)
+				}
+			}
+		})
+	}
+}

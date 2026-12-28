@@ -17,7 +17,7 @@ WITH member AS (
     a.credentials->'model_mapping', a.extra->'mixed_scheduling',
     a.extra->'openai_passthrough', a.extra->'openai_oauth_passthrough',
     a.extra->'openai_passthrough_model_filter', a.extra->'anthropic_passthrough'
-  )::text), ',' ORDER BY a.id) AS digest
+  )::text || COALESCE((a.extra->'video_lt_hidden_models')::text,'')), ',' ORDER BY a.id) AS digest
   FROM account_groups ag JOIN accounts a ON a.id=ag.account_id
   WHERE a.deleted_at IS NULL GROUP BY ag.group_id
 ), revisions AS (

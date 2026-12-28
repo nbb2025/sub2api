@@ -289,7 +289,7 @@ func (s *OpenAIGatewayService) SnapshotHFsyVideoPricing(ctx context.Context, key
 		if spec.perRequest {
 			unit = "request"
 		}
-		return nil, 0, fmt.Errorf("configure a model-specific HFsyAPI USD/%s price for %s %s", unit, upstream, spec.resolution)
+		return nil, 0, fmt.Errorf("configure a model-specific video-lt price per %s for %s %s", unit, upstream, spec.resolution)
 	}
 	snapshot.Prices[spec.resolution], snapshot.BillingModels[spec.resolution] = *price, billingModel
 	snapshot.PerRequest = spec.perRequest

@@ -618,8 +618,9 @@ func resolveModelsListCacheTTL(cfg *config.Config) time.Duration {
 // A group can switch between a concrete platform and composite routing.
 // Keep the existing invalidation keys, but only reuse the same account scope.
 type modelsListCacheEntry struct {
-	models []string
-	shared bool
+	videoSpecs map[string]hfsyVideoModelSpec
+	models     []string
+	shared     bool
 }
 
 func modelsListCacheKey(groupID *int64, platform string) string {
@@ -1701,22 +1702,24 @@ func (s *GatewayService) listModelCatalogAccounts(ctx context.Context, groupID *
 // Group allowlists and channel restrictions still apply after the catalog lookup.
 func (s *GatewayService) GetAvailableModels(ctx context.Context, groupID *int64, platform string) []string {
 	shared := s.cfg.UsesSharedSimpleModePool() && domain.UsesOpenAIGateway(platform)
-	return s.getAvailableModels(ctx, groupID, platform, shared)
+	models, _, _ := s.getAvailableModels(ctx, groupID, platform, shared)
+	return models
 }
 
 // GetCompositePlatformModels keeps discovery scoped to the accounts considered
 // by resolveCompositeModelOwnership, even in shared simple mode.
 func (s *GatewayService) GetCompositePlatformModels(ctx context.Context, groupID *int64, platform string) []string {
-	return s.getAvailableModels(ctx, groupID, platform, false)
+	models, _, _ := s.getAvailableModels(ctx, groupID, platform, false)
+	return models
 }
 
-func (s *GatewayService) getAvailableModels(ctx context.Context, groupID *int64, platform string, shared bool) []string {
+func (s *GatewayService) getAvailableModels(ctx context.Context, groupID *int64, platform string, shared bool) ([]string, map[string]hfsyVideoModelSpec, error) {
 	cacheKey := modelsListCacheKey(groupID, platform)
 	if s.modelsListCache != nil {
 		if cached, found := s.modelsListCache.Get(cacheKey); found {
 			if entry, ok := cached.(modelsListCacheEntry); ok && entry.shared == shared {
 				modelsListCacheHitTotal.Add(1)
-				return cloneStringSlice(entry.models)
+				return cloneStringSlice(entry.models), entry.videoSpecs, nil
 			}
 		}
 	}
@@ -1729,8 +1732,11 @@ func (s *GatewayService) getAvailableModels(ctx context.Context, groupID *int64,
 	} else {
 		accounts, err = s.listModelCatalogAccounts(ctx, groupID)
 	}
-	if err != nil || len(accounts) == 0 {
-		return nil
+	if err != nil {
+		return nil, nil, err
+	}
+	if len(accounts) == 0 {
+		return nil, nil, nil
 	}
 
 	// Filter by platform if specified. Mixed scheduling (a gemini group routing
@@ -1761,8 +1767,14 @@ func (s *GatewayService) getAvailableModels(ctx context.Context, groupID *int64,
 		}
 
 		mapping := acc.GetModelMapping()
+		hidden := hfsyHiddenVideoModels(&acc)
 		if len(mapping) > 0 {
 			for model := range mapping {
+				if hidden[model] {
+					// An explicitly hidden catalog must not fall back to defaults.
+					hasAnyMapping = true
+					continue
+				}
 				// Accounts pulled in through mixed scheduling only contribute the
 				// models that belong to the listing platform (e.g. an antigravity
 				// account's claude-* mappings must not surface on a gemini group).
@@ -1771,6 +1783,13 @@ func (s *GatewayService) getAvailableModels(ctx context.Context, groupID *int64,
 				}
 				modelSet[model] = struct{}{}
 				hasAnyMapping = true
+			}
+		} else if len(hidden) > 0 {
+			hasAnyMapping = true
+			for _, id := range HFsyVideoModelIDs() {
+				if !hidden[id] {
+					modelSet[id] = struct{}{}
+				}
 			}
 		} else if acc.IsSystemOneCapable() {
 			// System One 账号（TypeSafe / Ollama Cloud）空 mapping：
@@ -1790,7 +1809,7 @@ func (s *GatewayService) getAvailableModels(ctx context.Context, groupID *int64,
 	if !hasAnyMapping && platform == PlatformOpenAI {
 		models := filterRetiredOpenAIModelIDs(accounts, openai.DefaultModelIDs())
 		if len(models) != len(openai.DefaultModels) {
-			return models
+			return models, nil, nil
 		}
 	}
 	if !hasAnyMapping {
@@ -1798,7 +1817,7 @@ func (s *GatewayService) getAvailableModels(ctx context.Context, groupID *int64,
 			s.modelsListCache.Set(cacheKey, modelsListCacheEntry{shared: shared}, s.modelsListCacheTTL)
 			modelsListCacheStoreTotal.Add(1)
 		}
-		return nil
+		return nil, nil, nil
 	}
 
 	// Convert to slice
@@ -1811,18 +1830,22 @@ func (s *GatewayService) getAvailableModels(ctx context.Context, groupID *int64,
 	if platform == PlatformOpenAI {
 		models = supplementUnmappedOpenAIModels(accounts, models)
 		models = filterRetiredOpenAIModelIDs(accounts, models)
-		// nil means "use defaults" to listing callers; an empty filtered catalog
-		// must remain authoritative instead of resurrecting retired defaults.
-		if len(models) == 0 {
-			return models
-		}
+	}
+	// nil means "use defaults" to listing callers. Preserve authoritative
+	// empty results here because cloneStringSlice normalizes them to nil.
+	if len(models) == 0 {
+		return models, nil, nil
 	}
 
+	var videoSpecs map[string]hfsyVideoModelSpec
+	if platform == PlatformHFsyAPI {
+		videoSpecs = resolveVideoLTSpecs(accounts, models)
+	}
 	if s.modelsListCache != nil {
-		s.modelsListCache.Set(cacheKey, modelsListCacheEntry{models: cloneStringSlice(models), shared: shared}, s.modelsListCacheTTL)
+		s.modelsListCache.Set(cacheKey, modelsListCacheEntry{models: cloneStringSlice(models), shared: shared, videoSpecs: videoSpecs}, s.modelsListCacheTTL)
 		modelsListCacheStoreTotal.Add(1)
 	}
-	return cloneStringSlice(models)
+	return cloneStringSlice(models), videoSpecs, nil
 }
 
 // compositeOwnershipQueryPlatforms 返回 ownership 候选扫描的平台全集。
@@ -1868,6 +1891,15 @@ func (s *GatewayService) resolveCompositeModelOwnership(ctx context.Context, gro
 		return CompositeModelOwnership{}, err
 	}
 
+	ownership := compositeModelOwnershipForAccounts(accounts, model)
+	if s.modelsListCache != nil {
+		s.modelsListCache.Set(cacheKey, cloneCompositeModelOwnership(ownership), s.modelsListCacheTTL)
+	}
+	return ownership, nil
+}
+
+// Use the same platform precedence for routing and batched media discovery.
+func compositeModelOwnershipForAccounts(accounts []Account, model string) CompositeModelOwnership {
 	strongPlatforms := make(map[string]struct{})
 	wildcardPlatforms := make(map[string]struct{})
 	ownership := CompositeModelOwnership{}
@@ -1915,10 +1947,7 @@ func (s *GatewayService) resolveCompositeModelOwnership(ctx context.Context, gro
 			ownership.CandidatePlatforms = normalizeCompositeCandidatePlatforms(candidates)
 		}
 	}
-	if s.modelsListCache != nil {
-		s.modelsListCache.Set(cacheKey, cloneCompositeModelOwnership(ownership), s.modelsListCacheTTL)
-	}
-	return ownership, nil
+	return ownership
 }
 
 // cloneCompositeModelOwnership 复制候选平台切片：缓存值与调用方互不共享底层数组。

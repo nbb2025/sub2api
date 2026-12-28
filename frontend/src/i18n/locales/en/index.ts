@@ -14,8 +14,11 @@ export default {
     perSecond: 'Video per second',
     outputSeconds: 'Requested duration',
     baseUrlHint: 'Defaults to https://www.hfsyapi.cn. The connection test only reads the model list.',
-    billingHint: 'Set a USD price for each model. Fixed variants and MiniMax H3 bill once per successful task. Other models bill the requested output seconds.',
-    modelPricesHint: 'Use USD per request or USD per second as shown. Convert upstream CNY quotes to USD first.',
+    billingHint: 'Set retail prices in balance units. Fixed variants and MiniMax H3 bill once per successful task. Other models bill the requested output seconds.',
+    modelPricesHint: 'Enter prices in site balance units. There is no automatic currency conversion. Keep legacy prices for existing integrations.',
+    pricePerRequest: 'units/request',
+    pricePerSecond: 'units/s',
+    legacy: 'Legacy',
     modeHint: 'The gateway saves prices and multipliers when a job is submitted and settles successful jobs automatically.',
   },
   bailian: {

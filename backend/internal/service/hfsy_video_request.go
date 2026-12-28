@@ -6,6 +6,7 @@ import (
 	"net/netip"
 	"net/url"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -27,9 +28,38 @@ const (
 
 var hfsyReferenceTag = regexp.MustCompile(`(?i)@(image|video|audio|图片|视频|音频)?([0-9]+)\b`)
 
+// Restrict discovery only. An older integration may still send a mapped ID,
+// and polling and pricing must continue to recognize it.
+func hfsyHiddenVideoModels(account *Account) map[string]bool {
+	if account.Platform != PlatformHFsyAPI {
+		return nil
+	}
+	hidden := make(map[string]bool)
+	switch values := account.Extra["video_lt_hidden_models"].(type) {
+	case []any:
+		for _, raw := range values {
+			if id, ok := raw.(string); ok {
+				hidden[strings.TrimSpace(id)] = true
+			}
+		}
+	case []string:
+		for _, id := range values {
+			hidden[strings.TrimSpace(id)] = true
+		}
+	}
+	return hidden
+}
+
+// HFsyVideoModelIDs is the default public catalog for accounts without an
+// explicit mapping. The validator and admin pricing table keep archived IDs.
 func HFsyVideoModelIDs() []string {
 	ids := make([]string, 0, len(hfsyVideoModels))
 	for id := range hfsyVideoModels {
+		switch id {
+		case "sd-2-vip", "sd-2-fast-480", "sd-2-fast-720", "sd-2-vip-480",
+			"sd-2-vip-720", "sd-2-vip-1080", "sd-2-vip-4k", "sd-2.5-4k":
+			continue
+		}
 		ids = append(ids, id)
 	}
 	sort.Strings(ids)
@@ -172,7 +202,7 @@ func (r *HFsyVideoRequest) validateMediaURLs() error {
 // A mode is selected by the mapped model and its own documented fields.
 // Do not translate Muse videos[0] into a Seedance video_url or send Kling text
 // parameters with frame inputs. The original JSON is forwarded unchanged.
-func (r *HFsyVideoRequest) validateMode(spec hfsyVideoModelSpec) (bool, error) {
+func (r *HFsyVideoRequest) validateMode(spec hfsyVideoModelSpec, contract VideoLTCapabilities) (bool, error) {
 	start := r.StartImageURL != "" || r.fields["start_image_url"]
 	end := r.EndImageURL != "" || r.fields["end_image_url"]
 	frames := start || end
@@ -182,10 +212,10 @@ func (r *HFsyVideoRequest) validateMode(spec hfsyVideoModelSpec) (bool, error) {
 	function := r.FunctionMode != "" || r.fields["function_mode"]
 	source := r.Mode != "" || r.VideoURL != "" || r.fields["mode"] || r.fields["video_url"]
 	if source {
-		if spec.family != hfsySeedance25 && spec.family != hfsySeedance26 {
+		if len(contract.SourceModes) == 0 {
 			return false, fmt.Errorf("mode and video_url are unsupported for this model")
 		}
-		if r.Mode != "edit" && (r.Mode != "extend" || spec.family != hfsySeedance25) {
+		if !slices.Contains(contract.SourceModes, r.Mode) {
 			return false, fmt.Errorf("invalid source video mode for this model")
 		}
 		if !validHFsyMediaURL(r.VideoURL) {
@@ -207,7 +237,7 @@ func (r *HFsyVideoRequest) validateMode(spec hfsyVideoModelSpec) (bool, error) {
 			if ratio || res {
 				return false, fmt.Errorf("frame mode requires omitting ratio and resolution")
 			}
-			if spec.family == hfsyKling && r.EndImageURL == "" {
+			if contract.Frames == "pair" && r.EndImageURL == "" {
 				return false, fmt.Errorf("the Kling frame mode requires both start_image_url and end_image_url")
 			}
 			return false, nil
@@ -220,9 +250,7 @@ func (r *HFsyVideoRequest) validateMode(spec hfsyVideoModelSpec) (bool, error) {
 		if spec.family == hfsyH3 {
 			return false, fmt.Errorf("use orientation to select the MiniMax H3 aspect ratio")
 		}
-		switch r.Ratio {
-		case "9:16", "3:4", "1:1", "4:3", "16:9", "21:9":
-		default:
+		if !slices.Contains(contract.Ratios, r.Ratio) {
 			return false, fmt.Errorf("unsupported ratio")
 		}
 	}
@@ -235,8 +263,8 @@ func (r *HFsyVideoRequest) validateMode(spec hfsyVideoModelSpec) (bool, error) {
 			return false, fmt.Errorf("text generation with Kling requires function_mode=prompt and resolution=%s without orientation", spec.resolution)
 		}
 	case hfsyMuse:
-		if orient || !ratio || r.Resolution != "720p" {
-			return false, fmt.Errorf("the Muse model requires ratio and resolution=720p without orientation")
+		if orient || !ratio || r.Resolution != spec.resolution {
+			return false, fmt.Errorf("the Muse model requires ratio and resolution=%s without orientation", spec.resolution)
 		}
 	default:
 		if res {
@@ -271,14 +299,15 @@ func (r *HFsyVideoRequest) validate(spec hfsyVideoModelSpec) error {
 	if utf8.RuneCountInString(r.Prompt) > spec.maxPrompt {
 		return fmt.Errorf("prompt exceeds %d characters", spec.maxPrompt)
 	}
-	sourceVideoMode, err := r.validateMode(spec)
+	contract := spec.capabilities()
+	sourceVideoMode, err := r.validateMode(spec, contract)
 	if err != nil {
 		return err
 	}
 	if (spec.requireImage || (spec.videoNeedsImage && len(r.Videos) > 0) || (spec.audioNeedsImage && len(r.Audios) > 0)) && len(r.Images) == 0 {
 		return fmt.Errorf("at least one reference image is required")
 	}
-	if spec.requireVideo && len(r.Videos) == 0 {
+	if spec.museOperation != "" && len(r.Videos) == 0 {
 		return fmt.Errorf("the Muse edit and extend modes require the source video in videos[0]")
 	}
 	for _, medium := range []struct {
@@ -296,7 +325,16 @@ func (r *HFsyVideoRequest) validate(spec hfsyVideoModelSpec) error {
 	}
 	// The gateway sees URLs only. Reject combinations that cannot fit even
 	// with minimum-length clips. Upstream verifies the actual media.
-	if spec.family == hfsyHappyWan && len(r.Videos) > r.Duration {
+	for _, medium := range []struct {
+		kind  string
+		count int
+	}{{"video", len(r.Videos)}, {"audio", len(r.Audios)}} {
+		limits := contract.Files[medium.kind]
+		if limits.TotalSeconds > 0 && medium.count*limits.MinSeconds > limits.TotalSeconds {
+			return fmt.Errorf("reference %s clips cannot fit the %d second total", medium.kind, limits.TotalSeconds)
+		}
+	}
+	if contract.VideoWithinOutput && len(r.Videos)*contract.Files["video"].MinSeconds > r.Duration {
 		return fmt.Errorf("reference videos for HappyWan must fit the output duration")
 	}
 	if sourceVideoMode || (total == 0 && !spec.requireTags) {

@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/url"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -860,8 +861,13 @@ func (s *AccountTestService) fetchUpstreamModelListRequest(ctx context.Context, 
 	}
 	if account.Platform == PlatformHFsyAPI {
 		allowed := models[:0]
+		// A refresh on a new account must not restore every archived
+		// variant. Existing explicit imports are kept for API compatibility.
+		defaults := HFsyVideoModelIDs()
+		mapping := account.GetModelMapping()
 		for _, id := range models {
-			if _, ok := hfsyVideoModels[id]; ok {
+			_, existing := mapping[id]
+			if _, ok := hfsyVideoModels[id]; ok && (existing || slices.Contains(defaults, id)) {
 				allowed = append(allowed, id)
 			}
 		}
