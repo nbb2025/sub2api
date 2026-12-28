@@ -75,6 +75,30 @@ func TestGatewayModelsChannelRestriction(t *testing.T) {
 	}
 }
 
+func TestHFsyDefaultVideoCatalogHonorsChannelRestriction(t *testing.T) {
+	const groupID int64 = 43
+	const platform = service.PlatformHFsyAPI
+	wanted := []string{"kling-4.5-480", "muse-video-2.0-edit", "sd-2.6-flash-720-fixed"}
+	repo := &gatewayModelsAccountRepoStub{byGroup: map[int64][]service.Account{groupID: {}}}
+	channels := service.NewChannelService(&poolAttemptFakeChannelRepo{
+		channels: []service.Channel{{
+			ID: 3, Status: service.StatusActive, GroupIDs: []int64{groupID}, RestrictModels: true,
+			BillingModelSource: service.BillingModelSourceRequested,
+			ModelPricing:       []service.ChannelModelPricing{{Platform: platform, Models: wanted}},
+		}}, platforms: map[int64]string{groupID: platform},
+	}, nil, nil, nil, nil)
+	h := newGatewayModelsHandlerWithChannel(repo, channels)
+	rec := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(rec)
+	c.Request = httptest.NewRequest(http.MethodGet, "/v1/models", nil)
+	c.Set(string(middleware.ContextKeyAPIKey), &service.APIKey{Group: &service.Group{ID: groupID, Platform: platform}})
+	h.Models(c)
+	require.Equal(t, http.StatusOK, rec.Code)
+	var got gatewayModelsResponseForTest
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &got))
+	require.ElementsMatch(t, wanted, modelIDsForTest(got.Data))
+}
+
 func TestGatewayModelsChannelDefaultAndRetrieve(t *testing.T) {
 	const groupID int64 = 45
 	group := &service.Group{ID: groupID, Platform: service.PlatformOpenAI}

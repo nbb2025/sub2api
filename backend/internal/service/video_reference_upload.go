@@ -10,6 +10,9 @@ type VideoReferenceUploadRules struct {
 	Platform      string `json:"platform"`
 	MaxImageBytes int64  `json:"max_image_bytes"`
 	VideoAllowed  bool   `json:"video_allowed"`
+	// A public alias can point to multiple accounts. The uploader must
+	// enforce the intersection without exposing private upstream model IDs.
+	MediaProfiles []string `json:"media_profiles,omitempty"`
 }
 
 // ReferenceUploadRules resolves the media capabilities of the accounts that
@@ -49,7 +52,10 @@ func referenceUploadRules(accounts []Account, platform, model string) (VideoRefe
 			}
 			imageLimit = spec.maxImageBytes
 			if imageLimit == 0 {
-				imageLimit = 30_000_000
+				imageLimit = 200_000_000
+			}
+			if !slices.Contains(rules.MediaProfiles, spec.family) {
+				rules.MediaProfiles = append(rules.MediaProfiles, spec.family)
 			}
 			rules.VideoAllowed = rules.VideoAllowed && spec.maxVideos > 0
 		default:

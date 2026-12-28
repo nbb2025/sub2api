@@ -1515,7 +1515,7 @@ func (h *GatewayHandler) Models(c *gin.Context) {
 		return
 	}
 	if platform == service.PlatformHFsyAPI {
-		writeModelsList(c, platform, service.HFsyVideoModelIDs())
+		writeModelsList(c, platform, filter.FilterIDs(service.HFsyVideoModelIDs()))
 		return
 	}
 	if platform == service.PlatformTypeSafe {

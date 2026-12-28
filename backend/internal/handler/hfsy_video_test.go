@@ -87,7 +87,7 @@ func TestVideoReferenceUploadAuthorizationChecksGroupAndModel(t *testing.T) {
 	}{
 		{service.PlatformHFsyAPI, "minimax-h3", http.StatusOK, false},
 		{service.PlatformHFsyAPI, "sd-2.5-480", http.StatusOK, true},
-		{service.PlatformHFsyAPI, "sd-2.5-4k", http.StatusOK, false},
+		{service.PlatformHFsyAPI, "sd-2.5-4k", http.StatusOK, true},
 		{service.PlatformHFsyAPI, "sd-2.5-flash-720-fixed", http.StatusOK, true},
 		{service.PlatformHFsyAPI, "unknown", http.StatusForbidden, false},
 		{service.PlatformOpenAI, "sd-2.5-480", http.StatusForbidden, false},

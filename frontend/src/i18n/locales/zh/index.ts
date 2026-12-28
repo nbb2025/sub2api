@@ -14,8 +14,8 @@ export default {
     perSecond: '按秒（视频）',
     outputSeconds: '提交时长',
     baseUrlHint: '默认使用 https://www.hfsyapi.cn。连接测试只读取模型列表。',
-    billingHint: '为各模型填写美元单价。Flash 720 固定价和 MiniMax H3 按成功任务计费，其他 Seedance 型号按提交的输出秒数计费。',
-    modelPricesHint: '请按型号填写。Flash 720 固定价和 MiniMax H3 用 USD/次，其他 Seedance 型号用 USD/秒。',
+    billingHint: '按型号设置美元单价。带 fixed 的型号和 MiniMax H3 按成功任务计费，其余按提交的输出时长计费。',
+    modelPricesHint: '请按标注填写 USD/次或 USD/秒。上游人民币报价需要先换算成美元。',
     modeHint: '提交时锁定价格和倍率，任务成功后自动结算。',
   },
   bailian: {

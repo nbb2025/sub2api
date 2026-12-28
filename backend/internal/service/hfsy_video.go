@@ -307,14 +307,8 @@ func hfsyVideoUsage(resolution string, seconds int) *domain.VideoUsage {
 
 func (p GrokVideoPendingBilling) HFsyCompletedUsage() (*domain.VideoUsage, error) {
 	spec, ok := hfsyVideoModels[p.UpstreamModel]
-	minSeconds := spec.minSeconds
-	// Tasks accepted under the earlier four-second policy retain their tariff.
-	switch p.UpstreamModel {
-	case "sd-2-fast-480", "sd-2-fast-720", "sd-2-vip-480":
-		minSeconds = 4
-	}
 	if p.Platform != PlatformHFsyAPI || p.HFsyPricing == nil || !ok || p.HFsyPricing.PerRequest != spec.perRequest ||
-		p.VideoResolution != spec.resolution || p.VideoDurationSeconds < minSeconds || p.VideoDurationSeconds > spec.maxSeconds {
+		p.VideoResolution != spec.resolution || p.VideoDurationSeconds < spec.minSeconds || p.VideoDurationSeconds > spec.maxSeconds {
 		return nil, fmt.Errorf("HFsyAPI task billing snapshot is missing or invalid")
 	}
 	return hfsyVideoUsage(spec.resolution, p.VideoDurationSeconds), nil
@@ -330,7 +324,7 @@ func calculateHFsyVideoCost(pricing *VideoTaskPricingSnapshot, usage *domain.Vid
 		return nil, fmt.Errorf("invalid HFsyAPI video tariff")
 	}
 	duration, err := usage.Duration.Int64()
-	if err != nil || duration < 4 || duration > 30 || usage.Duration != usage.OutputVideoDuration || usage.InputVideoDuration != "0" {
+	if err != nil || duration < 2 || duration > 60 || usage.Duration != usage.OutputVideoDuration || usage.InputVideoDuration != "0" {
 		return nil, fmt.Errorf("invalid HFsyAPI output duration")
 	}
 	units := duration

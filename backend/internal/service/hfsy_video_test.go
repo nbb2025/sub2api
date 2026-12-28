@@ -29,11 +29,11 @@ func TestHFsyVideoRequestMediaConstraints(t *testing.T) {
 		`{"model":"sd-2.5-720","prompt":"x","duration":4,"end_image_url":"https://cdn.example/a.png"}`,
 		`{"model":"sd-2.5-480","prompt":"x","duration":4,"orientation":"portrait","start_image_url":"https://cdn.example/a.png"}`,
 		`{"model":"sd-2.5-480","prompt":"x","duration":4,"images":[],"start_image_url":"https://cdn.example/a.png"}`,
-		`{"model":"sd-2-fast-480","prompt":"street","duration":4,"orientation":"landscape","ratio":"21:9"}`,
-		`{"model":"sd-2-fast-720","prompt":"street","duration":4,"orientation":"landscape"}`,
-		`{"model":"sd-2-vip-480","prompt":"street","duration":4,"orientation":"landscape"}`,
+		`{"model":"sd-2-fast-480","prompt":"street","duration":3,"orientation":"landscape","ratio":"21:9"}`,
+		`{"model":"sd-2-fast-720","prompt":"street","duration":3,"orientation":"landscape"}`,
+		`{"model":"sd-2-vip-480","prompt":"street","duration":3,"orientation":"landscape"}`,
 		`{"model":"sd-2-mini-480","prompt":"@video1","duration":5,"orientation":"landscape","videos":["https://cdn.example/a.mp4"]}`,
-		`{"model":"sd-2.5-480","prompt":"wide","duration":5,"orientation":"landscape","ratio":"21:9"}`,
+		`{"model":"sd-2.5-480","prompt":"wide","duration":5,"orientation":"landscape","ratio":"32:9"}`,
 		`{"model":"sd-2.5-1080","prompt":"@image2","duration":4,"orientation":"landscape","images":["https://cdn.example/a.png"]}`,
 		`{"model":"minimax-h3","prompt":"x","duration":4,"orientation":"landscape","images":["https://cdn.example/a.png"]}`,
 		`{"model":"minimax-h3","prompt":"x","duration":5,"orientation":"landscape","images":["https://cdn.example/a.png"],"videos":["https://cdn.example/a.mp4"]}`,
@@ -73,18 +73,23 @@ func TestHFsyVideoModelBounds(t *testing.T) {
 		min, max, image, video, audio int
 	}{
 		{[]string{"sd-2.5-480", "sd-2.5-720", "sd-2.5-1080"}, 4, 30, 30, 10, 10},
-		{[]string{"sd-2.5-4k"}, 4, 30, 30, 0, 10},
+		{[]string{"sd-2.5-4k"}, 4, 30, 30, 10, 10},
 		{[]string{"sd-2.5-flash-480", "sd-2.5-flash-720", "sd-2.5-flash-720-fixed"}, 4, 30, 10, 5, 5},
-		{[]string{"sd-2-fast-480", "sd-2-fast-720", "sd-2-mini-480", "sd-2-mini-720", "sd-2-vip", "sd-2-vip-480", "sd-2-vip-720"}, 5, 15, 9, 3, 3},
-		{[]string{"sd-2-vip-1080", "sd-2-vip-4k"}, 4, 15, 9, 0, 3},
+		{[]string{"sd-2-fast-480", "sd-2-fast-720", "sd-2-mini-480", "sd-2-mini-720", "sd-2-vip-480", "sd-2-vip-720"}, 4, 15, 9, 3, 3},
+		{[]string{"sd-2-vip"}, 5, 15, 9, 3, 3},
+		{[]string{"sd-2-vip-1080", "sd-2-vip-4k"}, 4, 15, 9, 3, 3},
 		{[]string{"minimax-h3"}, 5, 15, 9, 0, 3},
 	} {
 		for _, id := range family.ids {
 			t.Run(id, func(t *testing.T) {
 				req := HFsyVideoRequest{Model: id, Prompt: "@image1", Orientation: "landscape", Duration: family.min}
 				req.Images = make([]string, family.image)
-				req.Videos = make([]string, min(family.video, 5))
-				req.Audios = make([]string, min(family.audio, 5))
+				if family.video > 0 {
+					req.Videos = make([]string, family.video)
+				}
+				if hfsyVideoModels[id].maxTotal == 0 {
+					req.Audios = make([]string, family.audio)
+				}
 				require.NoError(t, req.ValidateUpstreamModel(id))
 				req.Duration = family.max
 				require.NoError(t, req.ValidateUpstreamModel(id))
@@ -101,10 +106,6 @@ func TestHFsyVideoModelBounds(t *testing.T) {
 					original := *target.urls
 					*target.urls = make([]string, target.max+1)
 					require.ErrorContains(t, req.ValidateUpstreamModel(id), target.name+" supports at most")
-					if target.name != "images" && target.max > 5 {
-						*target.urls = make([]string, 6)
-						require.ErrorContains(t, req.ValidateUpstreamModel(id), "15 seconds")
-					}
 					*target.urls = original
 				}
 			})
@@ -124,10 +125,12 @@ func TestHFsyVideoEditAndExtendPreserveSourceFields(t *testing.T) {
 			require.JSONEq(t, `{"model":"`+model+`","mode":"`+mode+`","prompt":"continue downstream","duration":4,"video_url":"https://cdn.example/source-4s.mp4","images":["https://cdn.example/ref.png"]}`, string(body))
 		}
 	}
+	// Source URLs are checked before an alias has been resolved.
+	_, invalidURL := ParseHFsyVideoRequest([]byte(`{"model":"alias","prompt":"continue","duration":4,"mode":"extend","video_url":"https://media.internal/source.mp4"}`))
+	require.ErrorContains(t, invalidURL, "public HTTP(S)")
 	for _, test := range []struct{ fields, wantError string }{
 		{`"mode":"edit"`, "video_url"},
 		{`"video_url":"https://cdn.example/source.mp4"`, "mode"},
-		{`"mode":"extend","video_url":"https://media.internal/source.mp4"`, "public HTTP(S)"},
 		{`"mode":"extend","video_url":"https://cdn.example/source.mp4","videos":["https://cdn.example/ref.mp4"]`, "cannot be combined"},
 		{`"mode":"edit","video_url":"https://cdn.example/source.mp4","start_image_url":"https://cdn.example/ref.png"`, "cannot be combined"},
 	} {

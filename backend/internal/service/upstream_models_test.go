@@ -492,6 +492,28 @@ func TestBuildAnthropicUpstreamModelsRequestRejectsBedrock(t *testing.T) {
 	require.Equal(t, UpstreamModelSyncErrorUnsupported, syncErr.Kind)
 }
 
+func TestFetchHFsyUpstreamModelsOnlyImportsSupportedIDs(t *testing.T) {
+	upstream := &httpUpstreamRecorder{resp: &http.Response{
+		StatusCode: http.StatusOK,
+		Header:     http.Header{"Content-Type": []string{"application/json"}},
+		Body: io.NopCloser(strings.NewReader(`{"data":[
+			{"id":"wan-3.0-480"},{"id":"happywan-1080-fixed-nv"},{"id":"muse-video-2.0-extend"},{"id":"kling-4.5-480"},
+			{"id":"sd-2.6-4k"},{"id":"sd-2.6-flash-720-fixed"},{"id":"sd-2.6-flash-720-fixed"},{"id":"sd-2.5-720"},
+			{"id":"sd-2.6-4k-nv"},{"id":"sd-2.5-480-draft"},{"id":"sd-2.5-1080-final"},{"id":"unrelated"}
+		]}`)),
+	}}
+	svc := &AccountTestService{httpUpstream: upstream, cfg: upstreamModelSyncTestConfig()}
+	models, err := svc.FetchUpstreamSupportedModels(context.Background(), &Account{
+		ID: 34, Platform: PlatformHFsyAPI, Type: AccountTypeAPIKey,
+		Credentials: map[string]any{"api_key": "fixture-key", "base_url": "https://videos.example.com"},
+	})
+	require.NoError(t, err)
+	require.Equal(t, "https://videos.example.com/v1/models", upstream.lastReq.URL.String())
+	require.Equal(t, "Bearer fixture-key", upstream.lastReq.Header.Get("Authorization"))
+	require.ElementsMatch(t, []string{"wan-3.0-480", "happywan-1080-fixed-nv", "muse-video-2.0-extend", "kling-4.5-480",
+		"sd-2.6-4k", "sd-2.6-flash-720-fixed", "sd-2.5-720"}, models)
+}
+
 func TestFetchUpstreamSupportedModelsParsesOpenAIResponse(t *testing.T) {
 	t.Parallel()
 

@@ -21,15 +21,20 @@ func TestReferenceUploadRulesUseMappedModels(t *testing.T) {
 		accounts    []Account
 		imageBytes  int64
 		allowsVideo bool
+		profiles    []string
 	}{
-		{PlatformHFsyAPI, []Account{seedance}, 30_000_000, true},
-		{PlatformHFsyAPI, []Account{h3}, 20_000_000, false},
-		{PlatformHFsyAPI, []Account{seedance, h3}, 20_000_000, false},
-		{PlatformBailian, []Account{wan, h3}, 20_000_000, true},
+		{PlatformHFsyAPI, []Account{account(PlatformHFsyAPI, "happywan-720-fixed-nv")}, 20_000_000, false, []string{"happywan"}},
+		{PlatformHFsyAPI, []Account{account(PlatformHFsyAPI, "happywan-720"), account(PlatformHFsyAPI, "muse-video-2.0-edit")}, 20_000_000, true, []string{"happywan", "muse"}},
+		{PlatformHFsyAPI, []Account{account(PlatformHFsyAPI, "sd-2.6-4k"), account(PlatformHFsyAPI, "kling-4.5-480")}, 200_000_000, false, []string{"seedance26", "kling"}},
+		{PlatformHFsyAPI, []Account{account(PlatformHFsyAPI, "wan-3.0-480")}, 200_000_000, true, []string{"wan"}},
+		{PlatformHFsyAPI, []Account{seedance}, 200_000_000, true, []string{"seedance25"}},
+		{PlatformHFsyAPI, []Account{h3}, 20_000_000, false, []string{"h3"}},
+		{PlatformHFsyAPI, []Account{seedance, h3}, 20_000_000, false, []string{"seedance25", "h3"}},
+		{PlatformBailian, []Account{wan, h3}, 20_000_000, true, nil},
 	} {
 		rules, err := referenceUploadRules(tc.accounts, tc.platform, "public-video")
 		require.NoError(t, err)
-		require.Equal(t, VideoReferenceUploadRules{Platform: tc.platform, MaxImageBytes: tc.imageBytes, VideoAllowed: tc.allowsVideo}, rules)
+		require.Equal(t, VideoReferenceUploadRules{Platform: tc.platform, MaxImageBytes: tc.imageBytes, VideoAllowed: tc.allowsVideo, MediaProfiles: tc.profiles}, rules)
 	}
 	_, err := referenceUploadRules([]Account{seedance}, PlatformHFsyAPI, "undeclared")
 	require.ErrorIs(t, err, ErrNoAvailableAccounts)
