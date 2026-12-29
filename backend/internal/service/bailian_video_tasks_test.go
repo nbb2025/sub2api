@@ -84,13 +84,15 @@ func TestBailianBackgroundSettlementPersistsUsageAndRetriesWithoutPollingAgain(t
 	svc.cache = &bailianBillingStateCache{payload: map[string][]byte{}, claims: map[string]bool{}}
 	upstream := &grokMediaContentUpstreamStub{response: grokMediaContentStatusResponse(bailianCompletedBody(`{"video_count":1,"duration":30,"input_video_duration":5.125000001,"output_video_duration":24.874999999,"SR":1080}`))}
 	svc.httpUpstream = upstream
-	snapshot, err := svc.SnapshotBailianVideoPricing(ctx, key, account, "wan-public")
+	snapshot, err := svc.SnapshotBailianVideoPricing(ctx, key, account, "wan-public", "wan-public")
 	require.NoError(t, err)
 	task := &BailianVideoTask{TaskID: "bailian:wan-task", UserID: 92, APIKeyID: 91, GroupID: 90, AccountID: account.ID,
 		InboundEndpoint: "/v1/videos/generations",
 		QuotaPlatform:   PlatformBailian, LeaseToken: "lease-1", Pending: GrokVideoPendingBilling{Platform: PlatformBailian, Model: "wan-public", UpstreamModel: "wan3.0-video-prime", CreatedAt: time.Now().Add(-time.Minute).Format(time.RFC3339Nano), BailianPricing: snapshot}}
 	require.True(t, svc.BailianVideoTaskStorageAvailable(), "billing lanes must preserve durable task storage")
-	require.NoError(t, svc.StoreBailianVideoTask(ctx, task))
+	persisted, err := svc.StoreBailianVideoTask(ctx, task)
+	require.NoError(t, err)
+	require.True(t, persisted)
 	keys := NewAPIKeyService(bailianWorkerKeyRepo{}, nil, nil, nil, nil, nil, svc.cfg)
 	svc.settleBailianVideoTask(ctx, keys, task)
 	require.Equal(t, "pending", store.state)

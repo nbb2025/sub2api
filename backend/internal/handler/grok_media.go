@@ -138,6 +138,7 @@ func (h *OpenAIGatewayHandler) handleGrokMedia(c *gin.Context, endpoint service.
 		requestInfo = hfsyRequest.MediaRequestInfo()
 	}
 	requestModel := requestInfo.Model
+	publicModel := clientRequestedModel(c, requestModel)
 	routingModel := service.NormalizeGrokMediaModelForEndpoint(endpoint, requestModel, requestInfo.HasInputImage())
 	if endpoint.IsGenerationRequest() && strings.TrimSpace(requestModel) == "" {
 		h.errorResponse(c, http.StatusBadRequest, "invalid_request_error", "model is required")
@@ -208,7 +209,7 @@ func (h *OpenAIGatewayHandler) handleGrokMedia(c *gin.Context, endpoint service.
 	}
 
 	// 余额模式在途预留（与计费同口径估算；计费任务扣减余额缓存后才释放）。
-	if !endpoint.IsHFsyVideo() {
+	if !durableVideo {
 		inflightDone, inflightErr := reserveInflightBalance(c, h.billingCacheService, h.gatewayService, apiKey, subscription, grokMediaInflightEstimate(endpoint, routingModel, requestInfo, body))
 		if inflightErr != nil {
 			status, code, message, retryAfter := billingErrorDetails(inflightErr)
@@ -383,26 +384,27 @@ func (h *OpenAIGatewayHandler) handleGrokMedia(c *gin.Context, endpoint service.
 		)
 
 		account := selection.Account
-		bailianBillingModel := ""
 		var bailianPricing *service.BailianVideoPricingSnapshot
+		var reservationAmount float64
 		if endpoint == service.BailianEndpointCreate {
 			if !h.gatewayService.BailianVideoTaskStorageAvailable() {
 				h.errorResponse(c, http.StatusServiceUnavailable, "task_state_unavailable", "Bailian durable task storage is unavailable")
 				return
 			}
-			bailianBillingModel, err = h.gatewayService.ResolveBailianVideoBillingModel(apiKey, requestModel, account.GetMappedModel(requestModel), requestInfo.Resolution)
+			bailianPricing, err = h.gatewayService.SnapshotBailianVideoPricing(requestCtx, apiKey, account, publicModel, requestModel)
 			if err != nil {
 				h.errorResponse(c, http.StatusBadRequest, "billing_configuration_error", err.Error())
 				return
 			}
-			bailianPricing, err = h.gatewayService.SnapshotBailianVideoPricing(requestCtx, apiKey, account, requestModel)
-			if err != nil {
-				h.errorResponse(c, http.StatusBadRequest, "billing_configuration_error", err.Error())
+			if _, priced := bailianPricing.Prices[requestInfo.Resolution]; !priced {
+				h.errorResponse(c, http.StatusBadRequest, "billing_configuration_error", "Configure a Bailian USD/second price for "+publicModel+" "+requestInfo.Resolution)
 				return
 			}
 			if subscription != nil && apiKey.Group != nil && apiKey.Group.IsSubscriptionType() {
 				id := subscription.ID
 				bailianPricing.SubscriptionID = &id
+			} else {
+				reservationAmount = bailianPricing.BailianBalanceHold(requestInfo)
 			}
 		}
 		var hfsyPricing *service.VideoTaskPricingSnapshot
@@ -415,8 +417,7 @@ func (h *OpenAIGatewayHandler) handleGrokMedia(c *gin.Context, endpoint service.
 				h.errorResponse(c, http.StatusServiceUnavailable, "task_state_unavailable", "HFsyAPI durable task storage is unavailable")
 				return
 			}
-			var estimate float64
-			hfsyPricing, estimate, err = h.gatewayService.SnapshotHFsyVideoPricing(requestCtx, apiKey, account, hfsyRequest)
+			hfsyPricing, reservationAmount, err = h.gatewayService.SnapshotHFsyVideoPricing(requestCtx, apiKey, account, publicModel, hfsyRequest)
 			if err != nil {
 				h.errorResponse(c, http.StatusBadRequest, "billing_configuration_error", err.Error())
 				return
@@ -424,19 +425,7 @@ func (h *OpenAIGatewayHandler) handleGrokMedia(c *gin.Context, endpoint service.
 			if subscription != nil && apiKey.Group.IsSubscriptionType() {
 				id := subscription.ID
 				hfsyPricing.SubscriptionID = &id
-			} else if estimate > 0 && h.billingCacheService.InflightReservationEnabled() {
-				reservation, reserveErr := h.billingCacheService.ReserveInflight(requestCtx, apiKey.User, apiKey.Group, subscription, estimate)
-				if reserveErr != nil {
-					status, code, message, retryAfter := billingErrorDetails(reserveErr)
-					if retryAfter > 0 {
-						c.Header("Retry-After", strconv.Itoa(retryAfter))
-					}
-					h.errorResponse(c, status, code, message)
-					return
-				}
-				if reservation != nil {
-					defer reservation.HandlerDone()
-				}
+				reservationAmount = 0
 			}
 		}
 		if endpoint.IsGenerationRequest() && !endpoint.IsSeedance() && !durableVideo {
@@ -488,6 +477,34 @@ func (h *OpenAIGatewayHandler) handleGrokMedia(c *gin.Context, endpoint service.
 			return
 		}
 
+		taskPersisted := false
+		if reservationAmount > 0 && h.billingCacheService.InflightReservationEnabled() {
+			pricing := bailianPricing
+			if pricing == nil {
+				pricing = hfsyPricing
+			}
+			holdID, reserveErr := h.gatewayService.ReserveVideoTaskBalance(requestCtx, apiKey, reservationAmount, h.apiKeyService)
+			if holdID != "" {
+				defer func() {
+					if !taskPersisted {
+						ctx, cancel := context.WithTimeout(context.WithoutCancel(requestCtx), 5*time.Second)
+						defer cancel()
+						h.gatewayService.ReleaseUnboundVideoTaskBalance(ctx, holdID, h.apiKeyService)
+					}
+				}()
+			}
+			if reserveErr != nil {
+				if errors.Is(reserveErr, service.ErrInsufficientBalance) {
+					status, code, message, _ := billingErrorDetails(reserveErr)
+					h.errorResponse(c, status, code, message)
+				} else {
+					h.errorResponse(c, http.StatusServiceUnavailable, "task_state_unavailable", "Video task balance could not be reserved")
+				}
+				return
+			}
+			pricing.BalanceHoldID = holdID
+		}
+
 		service.SetOpsLatencyMs(c, service.OpsRoutingLatencyMsKey, time.Since(routingStart).Milliseconds())
 		forwardStart := time.Now()
 		writerSizeBeforeForward := c.Writer.Size()
@@ -498,8 +515,8 @@ func (h *OpenAIGatewayHandler) handleGrokMedia(c *gin.Context, endpoint service.
 			}
 			if endpoint.IsBailian() {
 				result, err := h.gatewayService.ForwardBailianVideo(requestCtx, c, account, endpoint, requestID, body)
-				if result != nil && bailianBillingModel != "" {
-					result.BillingModel = bailianBillingModel
+				if result != nil && bailianPricing != nil {
+					result.BillingModel = bailianPricing.BillingModels[result.VideoResolution]
 				}
 				return result, err
 			}
@@ -631,15 +648,17 @@ func (h *OpenAIGatewayHandler) handleGrokMedia(c *gin.Context, endpoint service.
 			pending := service.GrokVideoPendingBilling{
 				Platform: platform, Model: requestModel, BillingModel: firstNonEmptyString(result.BillingModel, requestModel),
 				UpstreamModel: result.UpstreamModel, VideoResolution: result.VideoResolution, VideoDurationSeconds: result.VideoDurationSeconds,
-				OriginalModel: clientRequestedModel(c, requestModel), CreatedAt: videoCreateStartedAt,
+				OriginalModel: publicModel, CreatedAt: videoCreateStartedAt,
 				BailianPricing: bailianPricing, HFsyPricing: hfsyPricing,
 			}
 			if durableVideo {
 				task := &service.BailianVideoTask{TaskID: result.ResponseID, UserID: subject.UserID, APIKeyID: apiKey.ID,
 					GroupID: *apiKey.GroupID, AccountID: account.ID, QuotaPlatform: service.QuotaPlatform(c.Request.Context(), apiKey),
 					InboundEndpoint: GetInboundEndpoint(c), Pending: pending}
-				if err := h.gatewayService.StoreBailianVideoTask(taskStateCtx, task); err != nil {
-					if retryErr := h.gatewayService.StoreBailianVideoTask(taskStateCtx, task); retryErr != nil {
+				taskPersisted, err = h.gatewayService.StoreBailianVideoTask(taskStateCtx, task)
+				if err != nil {
+					taskPersisted, err = h.gatewayService.StoreBailianVideoTask(taskStateCtx, task)
+					if err != nil {
 						h.errorResponse(c, http.StatusServiceUnavailable, "task_state_unavailable", "Video task was accepted upstream, but durable state could not be saved; do not resubmit generation")
 						return
 					}
@@ -653,7 +672,7 @@ func (h *OpenAIGatewayHandler) handleGrokMedia(c *gin.Context, endpoint service.
 					zap.String("request_id", result.ResponseID),
 					zap.Error(err),
 				)
-				if durableVideo {
+				if durableVideo && !taskPersisted {
 					if retryErr := h.gatewayService.BindGrokMediaVideoRequestAccount(taskStateCtx, apiKey.GroupID, result.ResponseID, subject.UserID, apiKey.ID, account.ID); retryErr != nil {
 						h.errorResponse(c, http.StatusServiceUnavailable, "task_state_unavailable", "Video task was accepted upstream, but gateway ownership could not be saved; do not resubmit generation")
 						return
@@ -677,11 +696,17 @@ func (h *OpenAIGatewayHandler) handleGrokMedia(c *gin.Context, endpoint service.
 						zap.String("request_id", result.ResponseID),
 						zap.Error(err2),
 					)
-					if durableVideo {
+					if durableVideo && !taskPersisted {
 						h.errorResponse(c, http.StatusServiceUnavailable, "task_state_unavailable", "Video task was accepted upstream, but its billing snapshot could not be saved; do not resubmit generation")
 						return
 					}
 				}
+			}
+		}
+		if durableVideo && result.VideoTaskOutcome == service.VideoTaskFailed {
+			task := &service.BailianVideoTask{TaskID: firstNonEmptyString(requestID, result.ResponseID), UserID: subject.UserID, APIKeyID: apiKey.ID}
+			if err := h.gatewayService.FinishUnsuccessfulVideoTask(taskStateCtx, task, "failed", h.apiKeyService); err != nil {
+				reqLog.Warn("video_task.failure_persistence_will_retry", zap.Error(err))
 			}
 		}
 		// Status poll OR content download can observe official done+video.url.

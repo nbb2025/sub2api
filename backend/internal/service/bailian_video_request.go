@@ -1,7 +1,6 @@
 package service
 
 import (
-	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
@@ -128,13 +127,17 @@ func parseBailianVideoRequest(body []byte, allowInline bool) (GrokMediaRequestIn
 			return info, fmt.Errorf("too many %s items", kind)
 		}
 		value := item.Get("url")
-		if value.Type != gjson.String || !validBailianMediaURL(kind, value.String(), allowInline) {
+		mediaURL := value.String()
+		if value.Type != gjson.String || !validBailianMediaURL(kind, mediaURL, allowInline) {
 			return info, fmt.Errorf("invalid %s URL", kind)
 		}
+		scheme, _, _ := strings.Cut(mediaURL, ":")
+		info.UsesOSS = info.UsesOSS || strings.EqualFold(scheme, "oss")
 		if kind == "first_frame" || kind == "last_frame" || kind == "reference_image" {
-			info.InputImageURLs = append(info.InputImageURLs, value.String())
+			info.InputImageURLs = append(info.InputImageURLs, mediaURL)
 		}
 	}
+	info.HasVideoReference = counts["reference_video"] > 0
 	if strings.TrimSpace(info.Prompt) == "" && len(counts) == 0 {
 		return info, fmt.Errorf("input.prompt or input.media is required")
 	}
@@ -204,5 +207,3 @@ func validBailianInlineMedia(kind, raw string, allowInlineAudioVideo bool) bool 
 	decoded, err := io.Copy(io.Discard, base64.NewDecoder(base64.StdEncoding.Strict(), strings.NewReader(payload)))
 	return err == nil && decoded > 0 && decoded <= int64(maxBytes)
 }
-
-func bailianUsesOSS(body []byte) bool { return bytes.Contains(body, []byte(`oss://`)) }

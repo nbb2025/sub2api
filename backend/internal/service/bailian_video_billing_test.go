@@ -127,7 +127,7 @@ func TestBailianPricingSnapshotSurvivesPriceAndSubscriptionChanges(t *testing.T)
 			account.RateMultiplier = &accountRate
 			logs, billing := &openAIRecordUsageLogRepoStub{inserted: true}, &openAIRecordUsageBillingRepoStub{}
 			svc := newOpenAIRecordUsageServiceWithBillingRepoForTest(logs, billing, &openAIRecordUsageUserRepoStub{}, &openAIRecordUsageSubRepoStub{}, nil)
-			snapshot, err := svc.SnapshotBailianVideoPricing(context.Background(), key, account, "wan-public")
+			snapshot, err := svc.SnapshotBailianVideoPricing(context.Background(), key, account, "wan-public", "wan-public")
 			require.NoError(t, err)
 			if subscription {
 				id := int64(73)
@@ -155,6 +155,37 @@ func TestBailianPricingSnapshotSurvivesPriceAndSubscriptionChanges(t *testing.T)
 				require.Equal(t, want.ActualCost, billing.lastCmd.BalanceCost)
 			}
 		})
+	}
+}
+
+func TestNativeVideoPricingPreservesPublicAliasAfterCompositeRewrite(t *testing.T) {
+	svc := &OpenAIGatewayService{cfg: &config.Config{}}
+	const publicModel, wanModel, ltModel = "video-alias", "wan3.0-video-prime", "minimax-h3"
+	for _, aliasOnly := range []bool{false, true} {
+		group := &Group{ID: 1, Platform: PlatformComposite, RateMultiplier: 1, VideoModelPrices: map[string]map[string]float64{
+			publicModel: {"720p": .4},
+		}}
+		if !aliasOnly {
+			group.VideoModelPrices[wanModel] = map[string]float64{"720p": .7}
+			group.VideoModelPrices[ltModel] = map[string]float64{"720p": .9}
+		}
+		key := &APIKey{ID: 2, User: &User{ID: 3}, GroupID: &group.ID, Group: group}
+		wan, err := svc.SnapshotBailianVideoPricing(context.Background(), key, bailianTestAccount(), publicModel, wanModel)
+		require.NoError(t, err)
+		require.Equal(t, publicModel, wan.BillingModels["720p"])
+		require.Equal(t, .4, wan.Prices["720p"])
+		require.Equal(t, .8, wan.BailianBalanceHold(GrokMediaRequestInfo{Resolution: "720p", DurationSeconds: 2}))
+		require.Equal(t, 12.0, wan.BailianBalanceHold(GrokMediaRequestInfo{Resolution: "720p", DurationSeconds: 2, HasVideoReference: true}))
+		require.Equal(t, 12.0, wan.BailianBalanceHold(GrokMediaRequestInfo{Resolution: "720p", DurationSeconds: -1}))
+
+		lt, quote, err := svc.SnapshotHFsyVideoPricing(context.Background(), key,
+			&Account{Platform: PlatformHFsyAPI, Type: AccountTypeAPIKey}, publicModel, &HFsyVideoRequest{
+				Model: ltModel, Prompt: "@image1 waves", Orientation: "landscape", Duration: 6,
+				Images: []string{"https://cdn.example/reference.png"},
+			})
+		require.NoError(t, err)
+		require.Equal(t, publicModel, lt.BillingModels["720p"])
+		require.Equal(t, .4, quote)
 	}
 }
 

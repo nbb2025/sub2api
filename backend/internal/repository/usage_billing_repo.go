@@ -173,12 +173,18 @@ func (r *usageBillingRepository) applyBatchImageBalanceHold(
 
 func (r *usageBillingRepository) applyUsageBillingEffects(ctx context.Context, tx *sql.Tx, cmd *service.UsageBillingCommand, result *service.UsageBillingApplyResult) error {
 	if cmd.SubscriptionCost > 0 && cmd.SubscriptionID != nil {
-		if err := incrementUsageBillingSubscription(ctx, tx, *cmd.SubscriptionID, cmd.SubscriptionCost); err != nil {
+		if err := incrementUsageBillingSubscription(ctx, tx, *cmd.SubscriptionID, cmd.SubscriptionCost, cmd.AcceptedVideoTaskKey); err != nil {
 			return err
 		}
 	}
 
-	if cmd.BalanceCost > 0 {
+	if cmd.VideoBalanceHoldID != "" {
+		newBalance, err := captureVideoTaskBalance(ctx, tx, cmd)
+		if err != nil {
+			return err
+		}
+		result.NewBalance = newBalance
+	} else if cmd.BalanceCost > 0 {
 		newBalance, sufficient, err := deductUsageBillingBalance(ctx, tx, cmd.UserID, cmd.BalanceCost)
 		if err != nil {
 			return err
@@ -214,7 +220,7 @@ func (r *usageBillingRepository) applyUsageBillingEffects(ctx context.Context, t
 	return nil
 }
 
-func incrementUsageBillingSubscription(ctx context.Context, tx *sql.Tx, subscriptionID int64, costUSD float64) error {
+func incrementUsageBillingSubscription(ctx context.Context, tx *sql.Tx, subscriptionID int64, costUSD float64, acceptedVideoTaskKey string) error {
 	const updateSQL = `
 		UPDATE user_subscriptions us
 		SET
@@ -224,11 +230,16 @@ func incrementUsageBillingSubscription(ctx context.Context, tx *sql.Tx, subscrip
 			updated_at = NOW()
 		FROM groups g
 		WHERE us.id = $2
-			AND us.deleted_at IS NULL
 			AND us.group_id = g.id
-			AND g.deleted_at IS NULL
+			AND ((us.deleted_at IS NULL AND g.deleted_at IS NULL) OR ($3 <> '' AND EXISTS (
+				SELECT 1 FROM bailian_video_tasks t WHERE t.task_key=$3
+					AND t.state IN ('pending','done') AND t.payload->'usage' IS NOT NULL
+					AND t.payload->>'user_id'=us.user_id::text AND t.payload->>'group_id'=us.group_id::text
+					AND COALESCE(t.payload#>>'{pending,bailian_pricing,subscription_id}',
+					             t.payload#>>'{pending,hfsy_pricing,subscription_id}')=us.id::text
+			)))
 	`
-	res, err := tx.ExecContext(ctx, updateSQL, costUSD, subscriptionID)
+	res, err := tx.ExecContext(ctx, updateSQL, costUSD, subscriptionID, acceptedVideoTaskKey)
 	if err != nil {
 		return err
 	}

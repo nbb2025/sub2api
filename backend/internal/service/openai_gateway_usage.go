@@ -672,8 +672,16 @@ func (s *OpenAIGatewayService) RecordUsage(ctx context.Context, input *OpenAIRec
 		)
 	}
 
-	simpleModeKeyRateLimitOnly := simpleModeKeyRateLimitBillingEnabled(s.cfg, apiKey)
-	if s.cfg != nil && s.cfg.RunMode == config.RunModeSimple && !simpleModeKeyRateLimitOnly {
+	acceptedVideoTaskKey, videoBalanceHoldID := "", ""
+	if durableVideoUsage && taskPricing != nil && (taskPricing.BalanceHoldID != "" || taskPricing.SubscriptionID != nil) {
+		acceptedVideoTaskKey = grokVideoPendingBillingKey(result.ResponseID, user.ID, apiKey.ID)
+		videoBalanceHoldID = taskPricing.BalanceHoldID
+		if acceptedVideoTaskKey == "" {
+			return errors.New("accepted video task key is unavailable")
+		}
+	}
+	simpleModeKeyRateLimitOnly := acceptedVideoTaskKey == "" && simpleModeKeyRateLimitBillingEnabled(s.cfg, apiKey)
+	if s.cfg != nil && s.cfg.RunMode == config.RunModeSimple && acceptedVideoTaskKey == "" && !simpleModeKeyRateLimitOnly {
 		if durableVideoUsage {
 			if s.usageLogRepo == nil {
 				return errors.New("video usage repository is unavailable")
@@ -701,6 +709,8 @@ func (s *OpenAIGatewayService) RecordUsage(ctx context.Context, input *OpenAIRec
 		AccountRateMultiplier:      accountRateMultiplier,
 		APIKeyService:              input.APIKeyService,
 		Platform:                   quotaPlatform,
+		AcceptedVideoTaskKey:       acceptedVideoTaskKey,
+		VideoBalanceHoldID:         videoBalanceHoldID,
 		SimpleModeKeyRateLimitOnly: simpleModeKeyRateLimitOnly,
 	}, s.billingDeps(), s.usageBillingRepo)
 

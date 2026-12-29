@@ -167,7 +167,7 @@ func TestHFsyVideo4KAndFixedTariffsSurviveTaskSnapshot(t *testing.T) {
 		t.Run(test.model, func(t *testing.T) {
 			for _, duration := range []int{4, 30} {
 				req := &HFsyVideoRequest{Model: test.model, Prompt: "river", Orientation: "portrait", Ratio: "3:4", Duration: duration}
-				price, estimate, err := svc.SnapshotHFsyVideoPricing(ctx, key, account, req)
+				price, estimate, err := svc.SnapshotHFsyVideoPricing(ctx, key, account, req.Model, req)
 				require.NoError(t, err)
 				require.Equal(t, test.perRequest, price.PerRequest)
 				want := test.price
@@ -225,7 +225,7 @@ func TestHFsyVideoWorkerRetriesFrozenTariff(t *testing.T) {
 	)}
 	svc.httpUpstream = upstream
 	input := &HFsyVideoRequest{Model: "minimax-h3", Prompt: "@image1 rabbit", Orientation: "portrait", Duration: 5, Images: []string{"https://cdn.example/a.png"}}
-	price, estimate, err := svc.SnapshotHFsyVideoPricing(ctx, key, account, input)
+	price, estimate, err := svc.SnapshotHFsyVideoPricing(ctx, key, account, input.Model, input)
 	require.NoError(t, err)
 	require.Equal(t, .25, estimate, "H3 estimate is per request")
 	task := &BailianVideoTask{
@@ -234,7 +234,9 @@ func TestHFsyVideoWorkerRetriesFrozenTariff(t *testing.T) {
 		Pending: GrokVideoPendingBilling{Platform: PlatformHFsyAPI, Model: input.Model, UpstreamModel: input.Model,
 			VideoResolution: "720p", VideoDurationSeconds: 5, CreatedAt: GrokVideoPendingCreatedAtNow(), HFsyPricing: price},
 	}
-	require.NoError(t, svc.StoreBailianVideoTask(ctx, task))
+	persisted, err := svc.StoreBailianVideoTask(ctx, task)
+	require.NoError(t, err)
+	require.True(t, persisted)
 	keys := NewAPIKeyService(bailianWorkerKeyRepo{}, nil, nil, nil, nil, nil, svc.cfg)
 	svc.settleBailianVideoTask(ctx, keys, task)
 	require.Equal(t, "pending", store.state)

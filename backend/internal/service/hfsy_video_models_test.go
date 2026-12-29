@@ -61,7 +61,7 @@ func TestHFsyNewVideoModelBoundariesAndBilling(t *testing.T) {
 			}
 			for _, secs := range []int{tc.min, tc.max} {
 				req.Duration = secs
-				price, estimate, err := svc.SnapshotHFsyVideoPricing(context.Background(), key, account, req)
+				price, estimate, err := svc.SnapshotHFsyVideoPricing(context.Background(), key, account, req.Model, req)
 				require.NoError(t, err)
 				require.Equal(t, tc.fixed, price.PerRequest)
 				require.Equal(t, tc.id, price.BillingModels[tc.tier])
@@ -86,7 +86,7 @@ func TestHFsyNewVideoModelBoundariesAndBilling(t *testing.T) {
 			}
 			req.Duration = tc.min
 			group.VideoModelPrices = nil
-			_, _, err := svc.SnapshotHFsyVideoPricing(context.Background(), key, account, req)
+			_, _, err := svc.SnapshotHFsyVideoPricing(context.Background(), key, account, req.Model, req)
 			require.ErrorContains(t, err, "model-specific")
 			req.Prompt += "山"
 			require.ErrorContains(t, req.ValidateUpstreamModel(tc.id), "prompt")

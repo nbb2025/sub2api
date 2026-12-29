@@ -157,6 +157,8 @@ type postUsageBillingParams struct {
 	AccountRateMultiplier float64
 	APIKeyService         APIKeyQuotaUpdater
 	Platform              string // 来自 APIKey 关联 Group 的平台标识
+	AcceptedVideoTaskKey  string
+	VideoBalanceHoldID    string
 	// SimpleModeKeyRateLimitOnly opts the request into the simple-mode billing
 	// path that records only API-key 5h/1d/7d window usage. It must not trigger
 	// balance, subscription, account, platform, or lifetime-key-quota effects.
@@ -371,12 +373,14 @@ func buildUsageBillingCommand(requestID string, usageLog *UsageLog, p *postUsage
 	}
 
 	cmd := &UsageBillingCommand{
-		RequestID:          requestID,
-		APIKeyID:           p.APIKey.ID,
-		UserID:             p.User.ID,
-		AccountID:          p.Account.ID,
-		AccountType:        p.Account.Type,
-		RequestPayloadHash: strings.TrimSpace(p.RequestPayloadHash),
+		RequestID:            requestID,
+		APIKeyID:             p.APIKey.ID,
+		UserID:               p.User.ID,
+		AccountID:            p.Account.ID,
+		AccountType:          p.Account.Type,
+		RequestPayloadHash:   strings.TrimSpace(p.RequestPayloadHash),
+		AcceptedVideoTaskKey: p.AcceptedVideoTaskKey,
+		VideoBalanceHoldID:   p.VideoBalanceHoldID,
 	}
 	if usageLog != nil {
 		cmd.Model = usageLog.Model
@@ -497,9 +501,21 @@ func finalizePostUsageBilling(ctx context.Context, p *postUsageBillingParams, de
 	}
 
 	if p.IsSubscriptionBill {
-		if p.Cost.ActualCost > 0 && p.User != nil && p.APIKey != nil && p.APIKey.GroupID != nil {
-			deps.billingCacheService.QueueUpdateSubscriptionUsage(p.User.ID, *p.APIKey.GroupID, p.Cost.ActualCost)
+		if p.Cost.ActualCost > 0 && p.User != nil && p.APIKey != nil && p.APIKey.GroupID != nil && deps.billingCacheService != nil {
+			if p.AcceptedVideoTaskKey != "" {
+				// A replacement subscription may already own this cache key.
+				if err := deps.billingCacheService.InvalidateSubscription(ctx, p.User.ID, *p.APIKey.GroupID); err != nil {
+					slog.Warn("video task subscription cache invalidation failed", "user_id", p.User.ID)
+				}
+			} else {
+				deps.billingCacheService.QueueUpdateSubscriptionUsage(p.User.ID, *p.APIKey.GroupID, p.Cost.ActualCost)
+			}
 		}
+	} else if p.VideoBalanceHoldID != "" && p.User != nil {
+		// The cache may already exclude the hold. Reload the actual available
+		// balance after capture rather than decrementing it a second time.
+		keys, _ := p.APIKeyService.(*APIKeyService)
+		invalidateVideoTaskBalance(ctx, p.User.ID, deps.billingCacheService, keys)
 	} else if p.Cost.ActualCost > 0 && p.User != nil {
 		syncBalanceCacheAfterDeduction(ctx, p, deps, result)
 	}

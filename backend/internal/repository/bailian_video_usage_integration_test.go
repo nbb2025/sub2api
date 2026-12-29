@@ -59,12 +59,14 @@ func TestBailianVideoBillingPrecisionAndDedup(t *testing.T) {
 	svc := service.NewOpenAIGatewayService(nil, logs, service.ProvideUsageBillingRepository(lanes), NewUserRepository(client, integrationDB), nil, nil, nil, cfg, nil, nil, service.NewBillingService(cfg, nil), nil, &service.BillingCacheService{}, nil, &service.DeferredService{}, nil, nil, nil, nil, nil, nil, nil)
 	usage := &domain.VideoUsage{Provider: service.PlatformBailian, InputVideoDuration: json.Number("5.125000001"), OutputVideoDuration: json.Number("24.874999999"), Duration: json.Number("30"), Resolution: "1080p"}
 	input := &service.OpenAIRecordUsageInput{Result: &service.OpenAIForwardResult{RequestID: task, ResponseID: task, Model: "wan3.0-video-prime", BillingModel: "wan3.0-video-prime", UpstreamModel: "wan3.0-video-prime", VideoCount: 1, VideoResolution: "1080p", VideoUsage: usage, Duration: time.Second}, APIKey: key, User: user, Account: account, QuotaPlatform: service.PlatformBailian, APIKeyService: keyService}
-	snapshot, err := svc.SnapshotBailianVideoPricing(ctx, key, account, "wan3.0-video-prime")
+	snapshot, err := svc.SnapshotBailianVideoPricing(ctx, key, account, "wan3.0-video-prime", "wan3.0-video-prime")
 	require.NoError(t, err)
 	input.Result.BailianVideoPricing = snapshot
 	durableTask.Pending = service.GrokVideoPendingBilling{Platform: service.PlatformBailian, Model: "wan3.0-video-prime", BailianPricing: snapshot}
 	require.True(t, svc.BailianVideoTaskStorageAvailable())
-	require.NoError(t, svc.StoreBailianVideoTask(ctx, durableTask))
+	persisted, err := svc.StoreBailianVideoTask(ctx, durableTask)
+	require.NoError(t, err)
+	require.True(t, persisted)
 	require.NoError(t, svc.PersistBailianVideoObservedUsage(ctx, task, user.ID, key.ID, usage))
 	storedTask, err := NewUsageBillingRepository(client, integrationDB).(service.BailianVideoTaskStore).GetBailianVideoTask(ctx, durableTask.StorageKey())
 	require.NoError(t, err)

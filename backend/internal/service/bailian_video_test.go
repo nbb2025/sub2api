@@ -94,6 +94,18 @@ func TestBailianNativeForwardingAndOSS(t *testing.T) {
 	for _, field := range []string{"input", "parameters", "future_field"} {
 		require.Equal(t, gjson.GetBytes(body, field).Raw, gjson.GetBytes(forwarded, field).Raw)
 	}
+
+	t.Run("escaped temporary URL", func(t *testing.T) {
+		escaped := strings.Replace(string(body), "oss://", `OSS:\/\/`, 1)
+		upstream.response = grokMediaContentStatusResponse(raw)
+		result, err := svc.ForwardBailianVideo(context.Background(), nil, bailianTestAccount(), BailianEndpointCreate, "", []byte(escaped))
+		require.NoError(t, err)
+		require.Equal(t, "bailian:wan-task", result.ResponseID)
+		require.Equal(t, "enable", upstream.request.Header.Get("X-DashScope-OssResourceResolve"))
+		forwarded, err := io.ReadAll(upstream.request.Body)
+		require.NoError(t, err)
+		require.Equal(t, "OSS://dashscope-instant/a.mp3", gjson.GetBytes(forwarded, "input.media.1.url").String())
+	})
 }
 
 func bailianCompletedBody(usage string) string {

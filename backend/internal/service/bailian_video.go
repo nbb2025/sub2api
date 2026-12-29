@@ -36,6 +36,7 @@ type VideoTaskPricingSnapshot struct {
 	RateMultiplier        float64            `json:"rate_multiplier"`
 	AccountRateMultiplier float64            `json:"account_rate_multiplier"`
 	SubscriptionID        *int64             `json:"subscription_id,omitempty"`
+	BalanceHoldID         string             `json:"balance_hold_id,omitempty"`
 	KeyQuota              float64            `json:"key_quota"`
 	KeyRateLimit5h        float64            `json:"key_rate_limit_5h"`
 	KeyRateLimit1d        float64            `json:"key_rate_limit_1d"`
@@ -43,6 +44,21 @@ type VideoTaskPricingSnapshot struct {
 	AccountQuotaLimit     float64            `json:"account_quota_limit"`
 	AccountDailyLimit     float64            `json:"account_daily_limit"`
 	AccountWeeklyLimit    float64            `json:"account_weekly_limit"`
+}
+
+// BailianBalanceHold estimates the wallet hold from the accepted tariff. Wan
+// reports the exact billable duration only at completion. Smart duration and
+// reference video can use the full 30-second combined allowance.
+func (p *VideoTaskPricingSnapshot) BailianBalanceHold(info GrokMediaRequestInfo) float64 {
+	seconds := info.DurationSeconds
+	if seconds < 1 || info.HasVideoReference {
+		seconds = 30
+	}
+	cost := decimal.NewFromFloat(p.Prices[info.Resolution]).
+		Mul(decimal.NewFromInt(int64(seconds))).
+		Mul(decimal.NewFromFloat(p.RateMultiplier)).
+		Round(UsageBillingMonetaryScale)
+	return cost.InexactFloat64()
 }
 
 // Bailian snapshots retain their existing JSON representation on disk.
@@ -67,14 +83,14 @@ func (s *OpenAIGatewayService) newVideoTaskPricingSnapshot(ctx context.Context, 
 	return snapshot, nil
 }
 
-func (s *OpenAIGatewayService) SnapshotBailianVideoPricing(ctx context.Context, key *APIKey, account *Account, model string) (*BailianVideoPricingSnapshot, error) {
+func (s *OpenAIGatewayService) SnapshotBailianVideoPricing(ctx context.Context, key *APIKey, account *Account, publicModel, routedModel string) (*BailianVideoPricingSnapshot, error) {
 	snapshot, err := s.newVideoTaskPricingSnapshot(ctx, key, account)
 	if err != nil {
 		return nil, err
 	}
 	group := bailianVideoPricingGroup(key, s.cfg)
 	for _, resolution := range []string{VideoBillingResolution480P, VideoBillingResolution720P, VideoBillingResolution1080P} {
-		billingModel, err := ResolveBailianVideoBillingModel(group, model, account.GetMappedModel(model), resolution)
+		billingModel, err := resolveBailianVideoBillingModel(group, resolution, publicModel, routedModel, account.GetMappedModel(routedModel))
 		if err != nil {
 			continue // An unpriced output resolution remains unavailable for billing.
 		}
@@ -178,6 +194,7 @@ func (s *OpenAIGatewayService) ForwardBailianVideo(ctx context.Context, c *gin.C
 	base = strings.TrimSuffix(strings.TrimRight(base, "/"), "/api/v1")
 	path, method := BailianVideoCreatePath, http.MethodPost
 	result := &OpenAIForwardResult{}
+	usesOSS := false
 	if endpoint == BailianEndpointCreate {
 		info, err := ParseBailianVideoRequestForContext(ctx, body)
 		if err != nil {
@@ -186,6 +203,7 @@ func (s *OpenAIGatewayService) ForwardBailianVideo(ctx context.Context, c *gin.C
 		result.Model, result.BillingModel = info.Model, info.Model
 		result.UpstreamModel = account.GetMappedModel(info.Model)
 		result.VideoResolution, result.VideoDurationSeconds = info.Resolution, info.DurationSeconds
+		usesOSS = info.UsesOSS
 		body, err = sjson.SetBytes(body, "model", result.UpstreamModel)
 		if err != nil {
 			return nil, err
@@ -216,7 +234,7 @@ func (s *OpenAIGatewayService) ForwardBailianVideo(ctx context.Context, c *gin.C
 	account.ApplyHeaderOverrides(req.Context(), req.Header)
 	if endpoint == BailianEndpointCreate {
 		req.Header.Set("X-DashScope-Async", "enable")
-		if bailianUsesOSS(body) {
+		if usesOSS {
 			req.Header.Set("X-DashScope-OssResourceResolve", "enable")
 		}
 	}
@@ -264,7 +282,9 @@ func (s *OpenAIGatewayService) ForwardBailianVideo(ctx context.Context, c *gin.C
 	}
 	result.ResponseID = BailianTaskKey(id)
 	switch gjson.GetBytes(raw, "output.task_status").String() {
-	case "PENDING", "RUNNING", "FAILED", "CANCELED", "UNKNOWN":
+	case "PENDING", "RUNNING", "UNKNOWN":
+	case "FAILED", "CANCELED":
+		result.VideoTaskOutcome = VideoTaskFailed
 	case "SUCCEEDED":
 		if strings.TrimSpace(gjson.GetBytes(raw, "output.video_url").String()) == "" {
 			return nil, fmt.Errorf("completed Bailian task is missing video_url")
@@ -274,6 +294,7 @@ func (s *OpenAIGatewayService) ForwardBailianVideo(ctx context.Context, c *gin.C
 			return nil, err
 		}
 		result.VideoUsage, result.VideoCount, result.VideoResolution = usage, 1, usage.Resolution
+		result.VideoTaskOutcome = VideoTaskSucceeded
 	default:
 		return nil, fmt.Errorf("invalid Bailian task status")
 	}
@@ -348,25 +369,25 @@ func bailianVideoPricingGroup(key *APIKey, cfg *config.Config) *Group {
 	return &copy
 }
 
-func (s *OpenAIGatewayService) ResolveBailianVideoBillingModel(key *APIKey, requested, upstream, resolution string) (string, error) {
-	return ResolveBailianVideoBillingModel(bailianVideoPricingGroup(key, s.cfg), requested, upstream, resolution)
-}
-
 // Explicit public-alias prices win, followed by the actual mapped Wan model,
 // then the group's common resolution rate. This keeps prime/standard distinct
 // even when an account exposes a friendly model alias.
 func ResolveBailianVideoBillingModel(group *Group, requested, upstream, resolution string) (string, error) {
+	return resolveBailianVideoBillingModel(group, resolution, requested, upstream)
+}
+
+func resolveBailianVideoBillingModel(group *Group, resolution string, models ...string) (string, error) {
 	if group == nil {
 		return "", fmt.Errorf("bailian video pricing requires a group")
 	}
-	for _, model := range []string{requested, upstream} {
+	for _, model := range models {
 		if LookupVideoModelPrice(group.VideoModelPrices, model, resolution) != nil {
 			_, err := BailianVideoUnitPrice(group, model, resolution)
 			return model, err
 		}
 	}
-	_, err := BailianVideoUnitPrice(group, requested, resolution)
-	return requested, err
+	_, err := BailianVideoUnitPrice(group, models[0], resolution)
+	return models[0], err
 }
 
 func CalculateBailianVideoCost(group *Group, model string, usage *domain.VideoUsage, multiplier float64) (*CostBreakdown, error) {

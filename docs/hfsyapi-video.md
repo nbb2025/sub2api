@@ -33,6 +33,8 @@
 
 HFsyAPI 独立分组也可使用 `POST /v1/videos/generations` 和 `GET /v1/videos/{id}`，请求和响应仍采用 HFsyAPI JSON。组合分组使用上表的原生接口。
 
+启用 `billing.inflight_reservation.enabled` 后，余额模式会按创建时的报价冻结金额。成功时从冻结金额结算，失败或过期时退回。
+
 当 iAgent 站点代理到同一套 Sub2API 时，客户端可在两个域名间沿用上表的原生路径、JSON、同一把分组 Key 及已创建任务的 ID。直连 HFsy 官方服务时使用 HFsy Key 和上游模型 ID。
 
 按型号校验 JSON。Wan 3.0、HappyWan 和 Seedance 2.6 的普通生成示例中还列出 `size: "large"`，可省略。Wan 3.0 另支持布尔值 `watermark`。首尾帧和原片模式请按各自的参数表填写。账号映射仅替换 `model`。媒体验证、计费和任务归属仍按本平台的分组与令牌执行。

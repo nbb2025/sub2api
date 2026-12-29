@@ -232,11 +232,11 @@ func (s *OpenAIGatewayService) ForwardHFsyVideo(ctx context.Context, c *gin.Cont
 		return nil, fmt.Errorf("HFsyAPI response task ID mismatch")
 	}
 	result.Duration = time.Since(started)
+	result.VideoTaskOutcome = outcome
 	var body []byte
 	if create {
 		body, err = json.Marshal(status)
 	} else {
-		result.VideoTaskOutcome = outcome
 		body, err = json.Marshal(struct {
 			Data    hfsyVideoResponse `json:"data"`
 			Success bool              `json:"success"`
@@ -251,7 +251,7 @@ func (s *OpenAIGatewayService) ForwardHFsyVideo(ctx context.Context, c *gin.Cont
 	return result, nil
 }
 
-func (s *OpenAIGatewayService) SnapshotHFsyVideoPricing(ctx context.Context, key *APIKey, account *Account, input *HFsyVideoRequest) (*VideoTaskPricingSnapshot, float64, error) {
+func (s *OpenAIGatewayService) SnapshotHFsyVideoPricing(ctx context.Context, key *APIKey, account *Account, publicModel string, input *HFsyVideoRequest) (*VideoTaskPricingSnapshot, float64, error) {
 	if input == nil {
 		return nil, 0, fmt.Errorf("HFsyAPI video request is required")
 	}
@@ -264,8 +264,12 @@ func (s *OpenAIGatewayService) SnapshotHFsyVideoPricing(ctx context.Context, key
 	if err != nil {
 		return nil, 0, err
 	}
-	billingModel := input.Model
+	billingModel := publicModel
 	price := LookupVideoModelPrice(key.Group.VideoModelPrices, billingModel, spec.resolution)
+	if price == nil && input.Model != publicModel {
+		billingModel = input.Model
+		price = LookupVideoModelPrice(key.Group.VideoModelPrices, billingModel, spec.resolution)
+	}
 	if price == nil {
 		billingModel = upstream
 		price = LookupVideoModelPrice(key.Group.VideoModelPrices, billingModel, spec.resolution)

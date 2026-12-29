@@ -63,9 +63,15 @@ WITH failures AS MATERIALIZED (
   SELECT (payload->>'group_id')::bigint,
     LOWER(BTRIM(COALESCE(NULLIF(BTRIM(payload#>>'{pending,original_model}'), ''), payload#>>'{pending,model}', ''))),
     updated_at, FALSE, NULL, NULL, NULL
-  FROM bailian_video_tasks
+  FROM bailian_video_tasks t
   WHERE state = 'failed' AND updated_at >= $1 AND updated_at < $2
     AND jsonb_typeof(payload->'group_id') = 'number'
+    AND NOT EXISTS (
+      SELECT 1 FROM model_video_outcomes v
+      WHERE v.api_key_id = CASE WHEN jsonb_typeof(t.payload->'api_key_id') = 'number'
+                               THEN (t.payload->>'api_key_id')::bigint END
+        AND v.request_id = 'grok-video:' || (t.payload->>'task_id')
+    )
 ), timed AS (
   -- Only text output has a first token. Measuring output speed additionally
   -- requires another token and a positive interval after the first one.

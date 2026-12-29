@@ -30,6 +30,8 @@ func TestHFsyVideoBillingPrecisionAndDedup(t *testing.T) {
 	taskKeys := []string{}
 	t.Cleanup(func() {
 		cleanupCtx := context.Background()
+		_, err := integrationDB.ExecContext(cleanupCtx, "DELETE FROM video_task_balance_holds WHERE user_id=$1", user.ID)
+		require.NoError(t, err)
 		for _, id := range taskKeys {
 			_, err := integrationDB.ExecContext(cleanupCtx, "DELETE FROM bailian_video_tasks WHERE task_key=$1", id)
 			require.NoError(t, err)
@@ -73,16 +75,27 @@ func TestHFsyVideoBillingPrecisionAndDedup(t *testing.T) {
 		{"minimax-h3", "720p", 5, .05},
 	} {
 		input := &service.HFsyVideoRequest{Model: model.name, Prompt: "@image1 moving leaves", Orientation: "landscape", Duration: model.seconds, Images: []string{"https://cdn.example/leaf.png"}}
-		snapshot, estimate, err := svc.SnapshotHFsyVideoPricing(ctx, key, account, input)
+		snapshot, estimate, err := svc.SnapshotHFsyVideoPricing(ctx, key, account, input.Model, input)
 		require.NoError(t, err)
 		require.Equal(t, model.want, estimate)
+		// Exercise both a legacy task without a hold and new per-second and flat-rate holds.
+		if model.name != "sd-2.5-1080" {
+			snapshot.BalanceHoldID, err = svc.ReserveVideoTaskBalance(ctx, key, estimate, keySvc)
+			require.NoError(t, err)
+			require.NotEmpty(t, snapshot.BalanceHoldID)
+			var frozen float64
+			require.NoError(t, integrationDB.QueryRowContext(ctx, "SELECT frozen_balance FROM users WHERE id=$1", user.ID).Scan(&frozen))
+			require.Equal(t, model.want, frozen)
+		}
 		task := &service.BailianVideoTask{
 			TaskID: service.HFsyVideoTaskKey(uuid.NewString()), UserID: user.ID, APIKeyID: key.ID, GroupID: group.ID, AccountID: account.ID,
 			Pending: service.GrokVideoPendingBilling{Platform: service.PlatformHFsyAPI, Model: model.name, UpstreamModel: model.name,
 				VideoResolution: model.resolution, VideoDurationSeconds: model.seconds, CreatedAt: service.GrokVideoPendingCreatedAtNow(), HFsyPricing: snapshot},
 		}
 		taskKeys = append(taskKeys, task.StorageKey())
-		require.NoError(t, svc.StoreBailianVideoTask(ctx, task))
+		persisted, err := svc.StoreBailianVideoTask(ctx, task)
+		require.NoError(t, err)
+		require.True(t, persisted)
 		usage, err := task.Pending.HFsyCompletedUsage()
 		require.NoError(t, err)
 		require.NoError(t, svc.PersistBailianVideoObservedUsage(ctx, task.TaskID, user.ID, key.ID, usage))
@@ -101,6 +114,9 @@ func TestHFsyVideoBillingPrecisionAndDedup(t *testing.T) {
 				APIKey: key, User: user, Account: account, QuotaPlatform: service.PlatformHFsyAPI, APIKeyService: keySvc}))
 		}
 		group.RateMultiplier = originalRate
+		var frozen float64
+		require.NoError(t, integrationDB.QueryRowContext(ctx, "SELECT frozen_balance FROM users WHERE id=$1", user.ID).Scan(&frozen))
+		require.Zero(t, frozen)
 		var logCount int
 		var cost float64
 		var resolution, usageResolution string

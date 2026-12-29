@@ -23,7 +23,7 @@ func TestModelRequestMetricsRollingWindow(t *testing.T) {
 	end := start.Add(24 * time.Hour)
 	t.Cleanup(func() {
 		_, _ = integrationDB.ExecContext(ctx, "DELETE FROM model_video_outcomes WHERE api_key_id = $1", key.ID)
-		_, _ = integrationDB.ExecContext(ctx, "DELETE FROM bailian_video_tasks WHERE task_key = 'model-metrics-bailian'")
+		_, _ = integrationDB.ExecContext(ctx, "DELETE FROM bailian_video_tasks WHERE task_key IN ('model-metrics-bailian','model-metrics-double-observed')")
 		_, _ = integrationDB.ExecContext(ctx, "DELETE FROM ops_error_logs WHERE api_key_id = $1", key.ID)
 		_, _ = integrationDB.ExecContext(ctx, "DELETE FROM usage_logs WHERE user_id = $1", user.ID)
 		_, _ = integrationDB.ExecContext(ctx, "DELETE FROM api_keys WHERE id = $1", key.ID)
@@ -108,10 +108,14 @@ func TestModelRequestMetricsRollingWindow(t *testing.T) {
 		Model: videoModel, Succeeded: true, CompletedAt: videoAt, LatencyMs: &latency}
 	require.NoError(t, repo.SaveModelVideoOutcome(ctx, complete))
 	require.NoError(t, repo.SaveModelVideoOutcome(ctx, complete))
+	const failedTaskID = "hfsyapi:model-metrics-failed"
 	require.NoError(t, repo.SaveModelVideoOutcome(ctx, service.ModelVideoOutcome{GroupID: group.ID, APIKeyID: key.ID,
-		RequestID: "grok-video:failed", Model: videoModel, CompletedAt: videoAt}))
+		RequestID: service.StableGrokVideoBillingRequestID(failedTaskID), Model: videoModel, CompletedAt: videoAt}))
 	_, err = integrationDB.ExecContext(ctx, `INSERT INTO bailian_video_tasks (task_key, payload, state, updated_at)
-		VALUES ('model-metrics-bailian', jsonb_build_object('group_id',$1::bigint,'pending',jsonb_build_object('original_model','wan-alias')),'failed',$2)`, group.ID, videoAt)
+		VALUES
+		    ('model-metrics-bailian', jsonb_build_object('group_id',$1::bigint,'pending',jsonb_build_object('original_model','wan-alias')),'failed',$2),
+		    ('model-metrics-double-observed', jsonb_build_object('group_id',$1::bigint,'api_key_id',$3::bigint,
+		        'task_id',$4::text,'pending',jsonb_build_object('original_model',$5::text)),'failed',$2)`, group.ID, videoAt, key.ID, failedTaskID, videoModel)
 	require.NoError(t, err)
 
 	metrics, err := repo.GetModelRequestMetrics(ctx, start, end, 3600)

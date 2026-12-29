@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/domain"
 	"github.com/Wei-Shaw/sub2api/internal/server/middleware"
@@ -203,5 +204,97 @@ func TestBailianHandlerCommitsSettlementBeforeReleasingResult(t *testing.T) {
 	h.BailianVideo(c)
 	require.Equal(t, 200, w.Code, w.Body.String())
 	require.Equal(t, 2, billing.calls, "post-commit marker skips repeat settlement")
+	slots.assertReleased(t)
+}
+
+type bailianHandlerTaskStore struct {
+	bailianHandlerBillingRepo
+	task *service.BailianVideoTask
+}
+
+func (r *bailianHandlerTaskStore) SaveBailianVideoTask(_ context.Context, task *service.BailianVideoTask) error {
+	r.task = task
+	return nil
+}
+
+func (r *bailianHandlerTaskStore) GetBailianVideoTask(_ context.Context, key string) (*service.BailianVideoTask, error) {
+	if r.task != nil && key == r.task.StorageKey() {
+		return r.task, nil
+	}
+	return nil, nil
+}
+
+func (*bailianHandlerTaskStore) LeaseBailianVideoTasks(context.Context, int) ([]*service.BailianVideoTask, error) {
+	return nil, nil
+}
+
+func (*bailianHandlerTaskStore) UpdateBailianVideoTask(context.Context, *service.BailianVideoTask, string, time.Time) error {
+	return nil
+}
+
+type bailianHandlerFaultyCache struct {
+	bailianReleasableCache
+	offline bool
+}
+
+func (c *bailianHandlerFaultyCache) SetSessionAccountID(ctx context.Context, group int64, key string, id int64, ttl time.Duration) error {
+	if c.offline {
+		return errors.New("temporary Redis write failure")
+	}
+	return c.bailianReleasableCache.SetSessionAccountID(ctx, group, key, id, ttl)
+}
+
+func (c *bailianHandlerFaultyCache) SetGrokVideoPendingBilling(ctx context.Context, key string, body []byte, ttl time.Duration) error {
+	if c.offline {
+		return errors.New("temporary Redis write failure")
+	}
+	return c.bailianReleasableCache.SetGrokVideoPendingBilling(ctx, key, body, ttl)
+}
+
+func TestBailianAcceptedIDSurvivesUnavailableRedisWrites(t *testing.T) {
+	h, slots, bindings, upstream := newGrokMediaSlotHandler(t, false, false, service.PlatformBailian)
+	cache := &bailianHandlerFaultyCache{bailianReleasableCache: bailianReleasableCache{bindings}, offline: true}
+	store := &bailianHandlerTaskStore{}
+	accounts := []service.Account{{ID: 1, Platform: service.PlatformBailian, Type: service.AccountTypeAPIKey,
+		Status: service.StatusActive, Schedulable: true, Concurrency: 50, GroupIDs: []int64{24},
+		Credentials: map[string]any{"api_key": "supplier-test-key", "base_url": "https://workspace.cn-beijing.maas.aliyuncs.com"}}}
+	repo := grokMediaSlotRepo{openAIImagesFailoverAccountRepo: openAIImagesFailoverAccountRepo{accounts: accounts}}
+	h.gatewayService = service.NewOpenAIGatewayService(repo, &bailianHandlerUsageRepo{}, store, nil, nil, nil,
+		cache, h.cfg, nil, service.NewConcurrencyService(slots), service.NewBillingService(h.cfg, nil), nil,
+		h.billingCacheService, upstream, &service.DeferredService{}, nil, nil, nil, nil, nil, nil, nil)
+	creates := 0
+	upstream.call = func(req *http.Request, _ int64) (*http.Response, error) {
+		body := `{"output":{"task_id":"recoverable","task_status":"PENDING"}}`
+		if req.Method == http.MethodPost {
+			creates++
+		} else {
+			body = `{"output":{"task_id":"recoverable","task_status":"SUCCEEDED","video_url":"https://cdn.example/paid.mp4"},"usage":{"video_count":1,"input_video_duration":0,"output_video_duration":5,"duration":5,"SR":1080}}`
+		}
+		return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": {"application/json"}}, Body: io.NopCloser(strings.NewReader(body))}, nil
+	}
+	request := func(method, path, body string) *httptest.ResponseRecorder {
+		c, w := grokMediaSlotContext(context.Background(), method == http.MethodPost)
+		key, _ := middleware.GetAPIKeyFromContext(c)
+		key.Group.Platform = service.PlatformBailian
+		c.Request = httptest.NewRequest(method, path, strings.NewReader(body))
+		c.Params = gin.Params{{Key: "task_id", Value: "recoverable"}}
+		h.BailianVideo(c)
+		return w
+	}
+	w := request(http.MethodPost, service.BailianVideoCreatePath, `{"model":"wan3.0-video","input":{"prompt":"waves"}}`)
+	require.Equal(t, 200, w.Code, w.Body.String())
+	require.Contains(t, w.Body.String(), `"task_id":"recoverable"`)
+	require.Equal(t, service.BailianTaskKey("recoverable"), store.task.TaskID)
+	require.Empty(t, bindings.pending)
+
+	cache.offline = false
+	h.cfg.RunMode = "standard"
+	for range 2 {
+		w = request(http.MethodGet, "/api/v1/tasks/recoverable", "")
+		require.Equal(t, 200, w.Code, w.Body.String())
+		require.Contains(t, w.Body.String(), "paid.mp4")
+	}
+	require.Equal(t, 1, creates)
+	require.Equal(t, 1, store.calls)
 	slots.assertReleased(t)
 }

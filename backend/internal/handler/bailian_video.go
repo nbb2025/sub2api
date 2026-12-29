@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/server/middleware"
@@ -18,6 +19,11 @@ func (h *OpenAIGatewayHandler) BailianVideo(c *gin.Context) {
 	key, ok := middleware.GetAPIKeyFromContext(c)
 	if !ok || key.Group == nil || key.GroupID == nil || (key.Group.Platform != service.PlatformBailian && key.Group.Platform != service.PlatformComposite) {
 		h.errorResponse(c, http.StatusNotFound, "not_found_error", "Bailian video requires a Bailian group")
+		return
+	}
+	if key.Group.Platform == service.PlatformComposite &&
+		c.Request.URL.Path != service.BailianVideoCreatePath && !strings.HasPrefix(c.Request.URL.Path, "/api/v1/tasks/") {
+		h.errorResponse(c, http.StatusNotFound, "not_found_error", "Use "+service.BailianVideoCreatePath+" and /api/v1/tasks/{task_id} for Bailian video on a composite group")
 		return
 	}
 	endpoint, taskID := service.BailianEndpointCreate, ""

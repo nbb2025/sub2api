@@ -2,7 +2,6 @@ package service
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"log/slog"
 	"sync"
@@ -50,6 +49,13 @@ type bailianVideoUsageObserver interface {
 	ObserveBailianVideoUsage(context.Context, string, *domain.VideoUsage) error
 }
 
+type videoTaskBalanceStore interface {
+	ReserveVideoTaskBalance(context.Context, string, int64, int64, float64) error
+	ReleaseUnboundVideoTaskBalance(context.Context, string) (int64, error)
+	ExpiredUnboundVideoTaskBalanceIDs(context.Context) ([]string, error)
+	FinishUnsuccessfulBailianVideoTask(context.Context, string, string, string) (int64, error)
+}
+
 func (s *OpenAIGatewayService) PersistBailianVideoObservedUsage(ctx context.Context, taskID string, userID, keyID int64, usage *domain.VideoUsage) error {
 	if store, ok := s.bailianTaskRepository().(bailianVideoUsageObserver); ok {
 		return store.ObserveBailianVideoUsage(ctx, grokVideoPendingBillingKey(taskID, userID, keyID), usage)
@@ -80,14 +86,17 @@ func (s *OpenAIGatewayService) BailianVideoTaskStorageAvailable() bool {
 	return s != nil && (s.bailianTaskStore() != nil || (s.cfg != nil && s.cfg.RunMode == config.RunModeSimple && !s.cfg.SimpleModeKeyRateLimitEnabled))
 }
 
-func (s *OpenAIGatewayService) StoreBailianVideoTask(ctx context.Context, task *BailianVideoTask) error {
+// StoreBailianVideoTask reports whether SQL can recover the accepted response
+// if populating Redis fails. Unbilled embedded deployments may use Redis only.
+func (s *OpenAIGatewayService) StoreBailianVideoTask(ctx context.Context, task *BailianVideoTask) (bool, error) {
 	if store := s.bailianTaskStore(); store != nil {
-		return store.SaveBailianVideoTask(ctx, task)
+		err := store.SaveBailianVideoTask(ctx, task)
+		return err == nil, err
 	}
 	if s.BailianVideoTaskStorageAvailable() { // Unbilled simple-mode test/embedded deployments.
-		return nil
+		return false, nil
 	}
-	return fmt.Errorf("bailian durable task storage is unavailable")
+	return false, fmt.Errorf("bailian durable task storage is unavailable")
 }
 
 // RestoreBailianVideoTaskBinding repairs a lost Redis owner/snapshot from SQL.
@@ -165,6 +174,7 @@ func (s *OpenAIGatewayService) pollBailianVideoTasks(ctx context.Context, keys *
 		})
 	}
 	wg.Wait()
+	s.expireUnboundVideoTaskBalances(ctx, keys)
 }
 
 func (s *OpenAIGatewayService) settleBailianVideoTask(parent context.Context, keys *APIKeyService, task *BailianVideoTask) {
@@ -175,7 +185,13 @@ func (s *OpenAIGatewayService) settleBailianVideoTask(parent context.Context, ke
 	defer func() {
 		updateCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 		defer cancel()
-		if err := store.UpdateBailianVideoTask(updateCtx, task, state, next); err != nil {
+		var err error
+		if state == "failed" || state == "expired" {
+			err = s.FinishUnsuccessfulVideoTask(updateCtx, task, state, keys)
+		} else {
+			err = store.UpdateBailianVideoTask(updateCtx, task, state, next)
+		}
+		if err != nil {
 			slog.Warn("bailian task progress persistence failed", "api_key_id", task.APIKeyID)
 		}
 	}()
@@ -224,30 +240,18 @@ func (s *OpenAIGatewayService) settleBailianVideoTask(parent context.Context, ke
 			}
 			return
 		}
-		if task.Pending.Platform == PlatformHFsyAPI {
-			switch result.VideoTaskOutcome {
-			case VideoTaskFailed:
-				state = "failed"
-				return
-			case VideoTaskSucceeded:
+		switch result.VideoTaskOutcome {
+		case VideoTaskFailed:
+			state = "failed"
+			return
+		case VideoTaskSucceeded:
+			if task.Pending.Platform == PlatformHFsyAPI {
 				result.VideoUsage, err = task.Pending.HFsyCompletedUsage()
 				if err != nil {
 					return
 				}
-			default:
-				return
 			}
-		}
-		if result.VideoUsage == nil {
-			var body struct {
-				Output struct {
-					Status string `json:"task_status"`
-				} `json:"output"`
-			}
-			_ = json.Unmarshal(result.DeferredMediaResponse.Body, &body)
-			if body.Output.Status == "FAILED" || body.Output.Status == "CANCELED" {
-				state = "failed"
-			}
+		default:
 			return
 		}
 		task.Usage = result.VideoUsage

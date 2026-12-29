@@ -21,6 +21,7 @@ var (
 	errUsageBillingBatchNilCommand       = errors.New("usage billing batch contains nil command")
 	errUsageBillingBatchDedupRowMissing  = errors.New("usage billing dedup row missing after claim conflict")
 	errUsageBillingBatchNonFiniteAmount  = errors.New("usage billing batch contains non-finite amount")
+	errUsageBillingBatchAcceptedVideo    = errors.New("accepted video tasks require individual usage settlement")
 )
 
 type usageBillingRequestKey struct {
@@ -104,6 +105,9 @@ func validateUsageBillingBatch(cmds []*service.UsageBillingCommand) (int64, erro
 	for i, cmd := range cmds {
 		if cmd == nil {
 			return 0, errUsageBillingBatchNilCommand
+		}
+		if cmd.AcceptedVideoTaskKey != "" || cmd.VideoBalanceHoldID != "" {
+			return 0, errUsageBillingBatchAcceptedVideo
 		}
 		cmd.Normalize()
 		if cmd.RequestID == "" {
@@ -332,7 +336,7 @@ func applyUsageBillingBatchSubscriptions(ctx context.Context, tx *sql.Tx, cmds [
 		return *cmd.SubscriptionID, cmd.SubscriptionCost, true
 	})
 	for _, id := range ids {
-		if err := incrementUsageBillingSubscription(ctx, tx, id, groups[id].sum.InexactFloat64()); err != nil {
+		if err := incrementUsageBillingSubscription(ctx, tx, id, groups[id].sum.InexactFloat64(), ""); err != nil {
 			return err
 		}
 	}
