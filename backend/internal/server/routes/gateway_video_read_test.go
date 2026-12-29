@@ -2333,3 +2333,64 @@ func TestGatewayVideoReadDynamicPlanProbeFailoverAndFutureSupport(t *testing.T) 
 		require.Equal(t, "Video verified on account 9699", gjson.GetBytes(w.Body.Bytes(), "output.1.content.0.text").String())
 	})
 }
+
+func TestGatewayVideoReadClientCoexistsWithHostedBridge(t *testing.T) {
+	// A single OAuth opt-in enables hosted file handling for the group. A
+	// local video_id must still travel on the ordinary Responses route.
+	for _, tc := range []struct {
+		name                   string
+		bridge, stream, apiKey bool
+	}{
+		{"web with search and account opt-in", false, true, false},
+		{"mobile non-streaming", true, false, false},
+		{"desktop via API key in mixed group", false, false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			oauth := newOAuthVideoTestAccount(601, 2, nil)
+			if !tc.bridge {
+				oauth.Extra = map[string]any{service.CodexVideoReadBridgeExtraKey: true}
+			}
+			pool := []service.Account{oauth}
+			expected := oauth.ID
+			if tc.apiKey {
+				key := newOAuthVideoTestAccount(602, 1, nil)
+				key.Type = service.AccountTypeAPIKey
+				key.Credentials = map[string]any{"api_key": "sk-upstream"}
+				pool = append(pool, key)
+				expected = key.ID
+			}
+			h := newVideoRouteHarness(t, tc.bridge, service.PlatformOpenAI, pool)
+			body := fmt.Sprintf(`{"model":"gpt-6.3-astra","stream":%t,"store":false,
+				"tools":[{"type":"video_read","execution":"client"},{"type":"function","name":"search_web","parameters":{"type":"object"}}],
+				"input":[{"role":"user","content":[{"type":"input_text","text":"Tell me what happens"},
+					{"type":"input_video_reference","execution":"client","video_id":"video_1"}]},
+					{"type":"video_metadata_call","execution":"client","id":"vmc_1","video_id":"video_1","call_id":"call_1"},
+					{"type":"video_metadata_call_output","execution":"client","call_id":"call_1","output":{"duration_seconds":36,"has_audio":true}}]}`, tc.stream)
+			post := func(payload string) *httptest.ResponseRecorder {
+				rec := httptest.NewRecorder()
+				req := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(payload))
+				req.Header.Set("Content-Type", "application/json")
+				req.Header.Set("Authorization", "Bearer sk-video-alice")
+				h.router.ServeHTTP(rec, req)
+				return rec
+			}
+			bad := post(strings.Replace(body, `"video_id"`, `"file_id":"file-control","video_id"`, 1))
+			require.Equal(t, http.StatusBadRequest, bad.Code, "%s", bad.Body.String())
+			require.Empty(t, h.upstream.snapshot())
+			rec := post(body)
+			require.Equal(t, http.StatusOK, rec.Code, "%s", rec.Body.String())
+			calls := h.upstream.snapshot()
+			require.Len(t, calls, 1)
+			require.Equal(t, expected, calls[0].accountID)
+			require.Contains(t, calls[0].url, "/responses")
+			// OAuth can prepend a developer message. Check the actual user
+			// content and the paired tool events independent of that prefix.
+			for _, path := range []string{
+				"tools.0", "tools.1.name", `input.#(role=="user").content`,
+				`input.#(type=="video_metadata_call")`, `input.#(type=="video_metadata_call_output")`,
+			} {
+				require.JSONEq(t, gjson.Get(body, path).Raw, gjson.GetBytes(calls[0].body, path).Raw, path)
+			}
+		})
+	}
+}

@@ -139,12 +139,22 @@ func Reference(body []byte) (string, bool, error) {
 		return "", false, nil
 	}
 	root := ojson.ParseBytes(body)
-	var matched bool
+	// Native Responses clients retain the video locally and respond to
+	// video_read calls themselves. Only an unambiguous client tool plus
+	// local video IDs may skip hosted validation. A mixed request must
+	// never turn a staged file_id into an ordinary upstream reference.
+	clientTools, clientRefs := 0, 0
+	var matched, hosted bool
 	toolsVal := root.Get("tools")
 	tools := toolsVal.Array()
 	for _, t := range tools {
 		if t.IsObject() && t.Get("type").String() == "video_read" {
 			matched = true
+			if t.Get("execution").String() == "client" && !t.Get("file_id").Exists() {
+				clientTools++
+			} else {
+				hosted = true
+			}
 		}
 	}
 	var id string
@@ -167,6 +177,15 @@ func Reference(body []byte) (string, bool, error) {
 			switch part.Get("type").String() {
 			case "input_video_reference":
 				matched = true
+				videoID := part.Get("video_id")
+				if part.Get("execution").String() == "client" && !part.Get("file_id").Exists() &&
+					videoID.Type == ojson.String && strings.TrimSpace(videoID.String()) != "" &&
+					m.Get("role").String() == "user" && (kind == "" || kind == "message") && m.Get("content").IsArray() {
+					clientRefs++
+					invalid = true // not a hosted reference
+					continue
+				}
+				hosted = true
 				if id != "" || part.Get("execution").String() != "server" || part.Get("file_id").String() == "" {
 					invalid = true
 				}
@@ -180,7 +199,7 @@ func Reference(body []byte) (string, bool, error) {
 			}
 		}
 	}
-	if !matched {
+	if !matched || (!hosted && clientTools == 1 && clientRefs > 0 && toolsVal.IsArray() && root.Get("input").IsArray()) {
 		return "", false, nil
 	}
 	if streamVal := root.Get("stream"); streamVal.Exists() && streamVal.Type != ojson.Null && (!streamVal.IsBool() || streamVal.Bool()) {

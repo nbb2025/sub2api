@@ -628,3 +628,39 @@ func TestRewriteReferenceFileIDAndFileNameContext(t *testing.T) {
 		t.Fatal("expected error when upstreamFileID is blank")
 	}
 }
+
+func TestReferenceLeavesClientVideoOnResponses(t *testing.T) {
+	const tool = `{"type":"video_read","execution":"client"}`
+	const part = `{"type":"input_video_reference","execution":"client","video_id":"video_1"}`
+	const body = `{"stream":true,"tools":[{"type":"web_search"},` + tool + `],"input":[
+		{"role":"developer","content":"Check metadata first"},
+		{"role":"user","content":[{"type":"input_text","text":"What changed?"},` + part + `]},
+		{"type":"video_metadata_call","execution":"client","video_id":"video_1","call_id":"call_1"},
+		{"type":"video_metadata_call_output","execution":"client","call_id":"call_1","output":{"has_audio":true}}
+	]}`
+	for _, client := range []string{
+		body,
+		strings.Replace(body, "true", "false", 1),
+		strings.Replace(body, part, part+","+strings.Replace(part, "video_1", "video_2", 1), 1),
+		strings.ReplaceAll(body, "client", `cl\u0069ent`),
+		strings.Replace(body, "Check metadata first", strings.Repeat("x", maxVideoRequestBodyBytes), 1),
+	} {
+		if id, matched, err := Reference([]byte(client)); id != "" || matched || err != nil {
+			t.Fatalf("client request routed to hosted read: id=%q, matched=%v, err=%v", id, matched, err)
+		}
+	}
+	for _, mixed := range []string{
+		strings.Replace(body, "client", "server", 1),
+		strings.Replace(body, part, `{"type":"input_video_reference","execution":"server","file_id":"file-control"}`, 1),
+		strings.Replace(body, part, part+`,{"type":"input_video_reference","execution":"server","file_id":"file-control"}`, 1),
+		strings.Replace(body, tool, tool+`,{"type":"video_read","execution":"server"}`, 1),
+		strings.Replace(body, `"video_id"`, `"\u0066ile_id":"file-control","video_id"`, 1),
+		strings.Replace(body, `"video_1"`, `"  "`, 1),
+		strings.Replace(body, `"video_1"`, `123`, 1),
+		strings.Replace(body, `"execution":"client",`, "", 1),
+	} {
+		if id, matched, err := Reference([]byte(mixed)); id != "" || !matched || err == nil {
+			t.Fatalf("ambiguous reference accepted: id=%q, matched=%v, err=%v", id, matched, err)
+		}
+	}
+}
