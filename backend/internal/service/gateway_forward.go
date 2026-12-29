@@ -662,6 +662,9 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 			}
 		}
 
+		if invalid := s.invalidMessagesHTTPReply(resp); invalid != nil {
+			return nil, invalid
+		}
 		// 检查是否需要通用重试（排除400，因为400已经在上面特殊处理过了）
 		if resp.StatusCode >= 400 && resp.StatusCode != 400 && s.shouldRetryUpstreamError(account, resp.StatusCode) {
 			if attempt < maxRetryAttempts {
@@ -1110,14 +1113,55 @@ func (s *GatewayService) isStickyAccountUpstreamRestricted(ctx context.Context, 
 	return s.isUpstreamModelRestrictedByChannel(ctx, *groupID, account, requestedModel)
 }
 
-// sseStreamErrorEventFailover 把上游 HTTP 200 + SSE 流体内的 event:error 帧转为
-// UpstreamFailoverError：尚未向客户端写出内容且错误类型为 overloaded_error 时按 529
-// 处理并触发账号侧副作用，其余按 403；同时登记 stream_error 运维记录。
+const InvalidStructuredReply GatewayFailureReason = "invalid_structured_reply"
+
+// A bridge can reject an already generated document before committing SSE
+// headers. Check this before either retry loop. Other 502s keep their body
+// for the normal upstream error policy.
+func (s *GatewayService) invalidMessagesHTTPReply(resp *http.Response) *UpstreamFailoverError {
+	if resp.StatusCode != http.StatusBadGateway || resp.Body == nil {
+		return nil
+	}
+	body, err := s.readUpstreamErrorBody(resp)
+	_ = resp.Body.Close()
+	if err == nil {
+		if invalid := invalidMessagesReply(resp.StatusCode, body); invalid != nil {
+			return invalid
+		}
+	}
+	resp.Body = io.NopCloser(bytes.NewReader(body))
+	return nil
+}
+
+// Older bridges sent only this exact api_error. Match no arbitrary prose:
+// an explicit status (especially a real permission error) takes priority.
+func invalidMessagesReply(status int, body []byte) *UpstreamFailoverError {
+	if status != http.StatusBadGateway || !gjson.ValidBytes(body) || anthropicPassthroughStreamErrorStatus(body) != status {
+		return nil
+	}
+	kind := gjson.GetBytes(body, "error.type").String()
+	if kind != "api_error" && kind != "upstream_error" {
+		return nil
+	}
+	code := gjson.GetBytes(body, "error.code").String()
+	if code != string(InvalidStructuredReply) && (code != "" ||
+		gjson.GetBytes(body, "error.message").String() != "invalid structured reply from Messages upstream") {
+		return nil
+	}
+	// Generation may already have been billed even when no text was emitted.
+	return &UpstreamFailoverError{
+		StatusCode: status, ResponseBody: body, Reason: InvalidStructuredReply,
+		Scope: GatewayFailureScopeRequest, Stage: GatewayFailureStageRequestCompatibility,
+		NextAccountAction: NextAccountStop,
+	}
+}
+
+// Messages and its compatibility routes share the same semantic SSE status.
+// Only a pre-output overload triggers the existing account policy.
 func (s *GatewayService) sseStreamErrorEventFailover(ctx context.Context, c *gin.Context, account *Account, resp *http.Response, rawData, model string, outputStarted bool) *UpstreamFailoverError {
 	body := []byte(rawData)
-	semanticStatus := http.StatusForbidden
-	if !outputStarted && gjson.GetBytes(body, "error.type").String() == "overloaded_error" {
-		semanticStatus = 529
+	semanticStatus := anthropicPassthroughStreamErrorStatus(body)
+	if !outputStarted && semanticStatus == 529 && gjson.GetBytes(body, "error.type").String() == "overloaded_error" {
 		syntheticResp := &http.Response{
 			StatusCode: semanticStatus,
 			Header:     resp.Header.Clone(),
@@ -1158,8 +1202,8 @@ func (s *GatewayService) sseStreamErrorEventFailover(ctx context.Context, c *gin
 		truncateString(rawData, 1000),
 	)
 
-	return &UpstreamFailoverError{
-		StatusCode:   semanticStatus,
-		ResponseBody: body,
+	if invalid := invalidMessagesReply(semanticStatus, body); invalid != nil {
+		return invalid
 	}
+	return &UpstreamFailoverError{StatusCode: semanticStatus, ResponseBody: body}
 }

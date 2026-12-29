@@ -120,6 +120,9 @@ func (s *GatewayService) forwardAnthropicAPIKeyPassthroughWithInput(
 			})
 		}
 
+		if invalid := s.invalidMessagesHTTPReply(resp); invalid != nil {
+			return nil, invalid
+		}
 		// 透传分支禁止 400 请求体降级重试（该重试会改写请求体）
 		if resp.StatusCode >= 400 && resp.StatusCode != 400 && s.shouldRetryUpstreamError(account, resp.StatusCode) {
 			if attempt < maxRetryAttempts {
@@ -566,8 +569,13 @@ func (s *GatewayService) handleStreamingResponseAnthropicAPIKeyPassthrough(
 		sawInBandError = true
 		rawBody := []byte(strings.TrimSpace(currentEventErrorData))
 		safeguardHit := MarkClaudeSafeguardError(c, claudeAccountPlatform(account), http.StatusOK, rawBody, usage)
-		if !safeguardHit {
-			semanticStatus := anthropicPassthroughStreamErrorStatus(rawBody)
+		semanticStatus := anthropicPassthroughStreamErrorStatus(rawBody)
+		if invalid := invalidMessagesReply(semanticStatus, rawBody); !safeguardHit && invalid != nil {
+			s.recordAnthropicPassthroughStreamErrorOps(c, account, resp, semanticStatus, rawBody)
+			if isClientUncommitted() {
+				return invalid
+			}
+		} else if !safeguardHit {
 			canFailover := s.shouldFailoverUpstreamError(semanticStatus)
 			allowAccountPolicy := canFailover || semanticStatus == http.StatusPaymentRequired
 			shouldDisable := s.applyAnthropicPassthroughStreamErrorSideEffects(ctx, c, account, semanticStatus, rawBody, model, allowAccountPolicy)

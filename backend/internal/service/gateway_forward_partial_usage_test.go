@@ -214,6 +214,81 @@ func TestGatewayService_Forward_FailoverErrorKeepsNilResult(t *testing.T) {
 	require.Nil(t, result, "failover 错误必须保持 result=nil，防止重试成功后双重计费")
 }
 
+func TestInvalidStructuredReplyBeforeSSEIsTerminal(t *testing.T) {
+	for _, account := range []*Account{newAnthropicOAuthAccountForPartialUsageTest(), newAnthropicAPIKeyAccountForTest()} {
+		t.Run(account.Name, func(t *testing.T) {
+			c, _ := gin.CreateTestContext(httptest.NewRecorder())
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
+			body := []byte(`{"model":"claude-opus-5-6","stream":true,"messages":[{"role":"user","content":"draw"}]}`)
+			parsed, err := ParseGatewayRequest(NewRequestBodyRef(body), PlatformAnthropic)
+			require.NoError(t, err)
+			const payload = `{"error":{"type":"api_error","code":"invalid_structured_reply","message":"invalid reply"}}`
+			upstream := &anthropicHTTPUpstreamRecorder{resp: &http.Response{
+				StatusCode: http.StatusBadGateway, Header: http.Header{"Content-Type": []string{"application/json"}},
+				Body: io.NopCloser(strings.NewReader(payload)),
+			}}
+			result, err := newForwardPartialUsageServiceForTest(upstream).Forward(t.Context(), c, account, parsed)
+			var failure *UpstreamFailoverError
+			require.ErrorAs(t, err, &failure)
+			require.Nil(t, result)
+			require.Equal(t, InvalidStructuredReply, failure.Reason)
+			require.Equal(t, payload, string(failure.ResponseBody))
+			require.False(t, failure.ShouldRetryNextAccount())
+			require.False(t, failure.RetryableOnSameAccount)
+			require.False(t, failure.ShouldReportAccountScheduleFailure())
+		})
+	}
+}
+
+func TestInvalidStructuredReplyDoesNotConsumeOtherErrors(t *testing.T) {
+	s := newForwardPartialUsageServiceForTest(&anthropicHTTPUpstreamRecorder{})
+	for _, payload := range []string{
+		`{"error":{"type":"api_error","code":"invalid_structured_reply","status":403}}`,
+		`{"error":{"type":"upstream_error","message":"temporary error"}}`,
+		`{"error":{"type":"api_error","code":"invalid_structured_reply"}`,
+		"gateway is unavailable",
+	} {
+		resp := &http.Response{StatusCode: http.StatusBadGateway, Body: io.NopCloser(strings.NewReader(payload))}
+		require.Nil(t, s.invalidMessagesHTTPReply(resp))
+		got, err := io.ReadAll(resp.Body)
+		require.NoError(t, err)
+		require.Equal(t, payload, string(got))
+	}
+}
+
+func TestMessagesSSEErrorClassification(t *testing.T) {
+	for _, tc := range []struct {
+		name, event string
+		status      int
+		badFormat   bool
+	}{
+		{"legacy bridge", `{"type":"error","error":{"type":"api_error","message":"invalid structured reply from Messages upstream"}}`, 502, true},
+		{"bridge", `{"type":"error","error":{"type":"api_error","code":"invalid_structured_reply","message":"bad reply"}}`, 502, true},
+		{"permission", `{"type":"error","error":{"type":"permission_error","message":"invalid structured reply from Messages upstream"}}`, 403, false},
+		{"explicit permission", `{"type":"error","error":{"status_code":403,"type":"api_error","code":"invalid_structured_reply"}}`, 403, false},
+		{"limit", `{"type":"error","error":{"type":"rate_limit_error"}}`, 429, false},
+		{"other", `{"type":"error","error":{"type":"api_error","message":"unknown"}}`, 502, false},
+		{"unknown", "unrecognized", 502, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, started := range []bool{false, true} {
+				c, _ := gin.CreateTestContext(httptest.NewRecorder())
+				c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
+				s := newForwardPartialUsageServiceForTest(&anthropicHTTPUpstreamRecorder{})
+				failure := s.sseStreamErrorEventFailover(t.Context(), c, newAnthropicOAuthAccountForPartialUsageTest(), &http.Response{StatusCode: 200}, tc.event, "claude-opus-5-6", started)
+				require.Equal(t, tc.status, failure.StatusCode)
+				require.Equal(t, tc.event, string(failure.ResponseBody))
+				require.Equal(t, tc.badFormat, failure.Reason == InvalidStructuredReply)
+				if tc.badFormat {
+					require.False(t, failure.ShouldRetryNextAccount())
+					require.False(t, failure.ShouldReportAccountScheduleFailure())
+					require.False(t, failure.RetryableOnSameAccount)
+				}
+			}
+		})
+	}
+}
+
 func TestGatewayService_Forward_PreOutputSSEOverloadedErrorUsesSemantic529(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 
@@ -261,7 +336,7 @@ func TestGatewayService_Forward_PreOutputSSEOverloadedErrorUsesSemantic529(t *te
 	require.Empty(t, rec.Body.String(), "pre-output overload must remain eligible for account failover")
 }
 
-func TestGatewayService_Forward_PostOutputSSEOverloadedErrorKeepsExistingStatus(t *testing.T) {
+func TestGatewayService_Forward_PostOutputSSEOverloadedErrorReportsOverloadWithoutSideEffects(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 
 	rec := httptest.NewRecorder()
@@ -296,7 +371,7 @@ func TestGatewayService_Forward_PostOutputSSEOverloadedErrorKeepsExistingStatus(
 
 	var failoverErr *UpstreamFailoverError
 	require.ErrorAs(t, err, &failoverErr)
-	require.Equal(t, http.StatusForbidden, failoverErr.StatusCode)
+	require.Equal(t, 529, failoverErr.StatusCode)
 	require.JSONEq(t, errorJSON, string(failoverErr.ResponseBody))
 	require.Zero(t, repo.tempCalls)
 	require.Contains(t, rec.Body.String(), "message_start")

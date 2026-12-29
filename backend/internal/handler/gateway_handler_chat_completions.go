@@ -696,6 +696,10 @@ func (h *GatewayHandler) handleCCFailoverExhausted(c *gin.Context, lastErr *serv
 		}
 		h.chatCompletionsErrorResponse(c, status, errType, message)
 	}
+	if lastErr != nil && lastErr.Reason == service.InvalidStructuredReply {
+		writeError(http.StatusBadGateway, string(service.InvalidStructuredReply), invalidReplyMessage)
+		return
+	}
 	if lastErr != nil {
 		applyRateLimitRetryAfter(c, lastErr, h.cfg)
 	}
