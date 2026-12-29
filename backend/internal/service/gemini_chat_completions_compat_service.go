@@ -61,6 +61,7 @@ func (s *GeminiMessagesCompatService) ForwardAsChatCompletions(
 	if err != nil {
 		return nil, s.writeChatCompletionsError(c, http.StatusBadRequest, "invalid_request_error", err.Error())
 	}
+	restoreGeminiSearchSignature(&ccReq, anthropicReq)
 	anthropicReq.Stream = clientStream
 
 	claudeBody, err := json.Marshal(anthropicReq)
@@ -115,7 +116,7 @@ func (s *GeminiMessagesCompatService) forwardClaudeBodyAsOpenAI(
 	if geminiImageGenerationDenied(c, geminiReq, originalModel, req.Model, mappedModel) {
 		return nil, s.writeGeminiOpenAIError(c, opts.protocol, http.StatusBadRequest, "invalid_request_error", ImageGenerationPermissionMessage())
 	}
-	geminiReq = ensureGeminiFunctionCallThoughtSignatures(geminiReq)
+	geminiReq = prepareGeminiFunctionTurns(geminiReq)
 	geminiReq = applyGeminiCompatThinkingConfig(geminiReq, claudeBody, mappedModel, clientStream)
 	geminiReq = applyGeminiChatResponseFormat(geminiReq, opts.responseFormat, mappedModel)
 
@@ -293,7 +294,7 @@ func (s *GeminiMessagesCompatService) forwardClaudeBodyAsOpenAI(
 				return nil, err
 			}
 		} else {
-			c.JSON(http.StatusOK, apicompat.ResponsesToChatCompletions(responsesResp, originalModel))
+			writeGeminiChatJSON(c, responsesResp, originalModel, collected)
 		}
 		usage = usageObj2
 	} else {
@@ -518,9 +519,91 @@ func (s *GeminiMessagesCompatService) handleOpenAINonStreamingResponseFromGemini
 		return usage, nil
 	}
 
-	chatResp := apicompat.ResponsesToChatCompletions(responsesResp, originalModel)
-	c.JSON(http.StatusOK, chatResp)
+	writeGeminiChatJSON(c, responsesResp, originalModel, geminiResp)
 	return usage, nil
+}
+
+// The intermediate Anthropic representation maps unknown Gemini endings to
+// end_turn. Preserve the original signal so a blocked/interrupted synthesis
+// cannot be mistaken for a clean empty stop after a successful search.
+func geminiChatTermination(frame map[string]any, previous string) string {
+	if previous == "gemini_upstream_error" || isGeminiContentFilterFinishReason(previous) {
+		return previous
+	}
+	if frame["error"] != nil {
+		return "gemini_upstream_error"
+	}
+	feedback, _ := frame["promptFeedback"].(map[string]any)
+	if reason, _ := feedback["blockReason"].(string); reason != "" && reason != "BLOCK_REASON_UNSPECIFIED" {
+		return "SAFETY"
+	}
+	if candidates, _ := frame["candidates"].([]any); len(candidates) > 0 {
+		candidate, _ := candidates[0].(map[string]any)
+		ratings, _ := candidate["safetyRatings"].([]any)
+		for _, raw := range ratings {
+			if rating, _ := raw.(map[string]any); rating["blocked"] == true {
+				return "SAFETY"
+			}
+		}
+	}
+	if reason := strings.ToUpper(strings.TrimSpace(extractGeminiFinishReason(frame))); reason != "" {
+		// A synthetic trailing STOP must not overwrite a tool failure,
+		// a token limit or a provider block from a previous frame.
+		if previous != "" && previous != "STOP" && !isGeminiContentFilterFinishReason(reason) {
+			return previous
+		}
+		return reason
+	}
+	return previous
+}
+
+func geminiChatFailure(reason string, hasOutput bool) string {
+	if reason == "gemini_upstream_error" {
+		return reason
+	}
+	if hasOutput || reason == "STOP" || reason == "MAX_TOKENS" || isGeminiContentFilterFinishReason(reason) {
+		return ""
+	}
+	switch reason {
+	case "UNEXPECTED_TOOL_CALL", "MALFORMED_FUNCTION_CALL", "TOO_MANY_TOOL_CALLS":
+		return reason
+	default:
+		return "gemini_incomplete"
+	}
+}
+
+func writeGeminiChatJSON(c *gin.Context, resp *apicompat.ResponsesResponse, model string, frame map[string]any) {
+	chat := apicompat.ResponsesToChatCompletions(resp, model)
+	for _, choice := range chat.Choices {
+		msg := choice.Message
+		if len(msg.ToolCalls) == 1 && msg.ToolCalls[0].Function.Name == "search_web" {
+			for _, part := range extractGeminiParts(frame) {
+				if call, _ := part["functionCall"].(map[string]any); call["name"] == "search_web" {
+					signature, _ := part["thoughtSignature"].(string)
+					attachGeminiSearchSignature(msg.ToolCalls, signature)
+					break
+				}
+			}
+		}
+	}
+	finishGeminiChatJSON(c, chat, geminiChatTermination(frame, ""))
+}
+
+func finishGeminiChatJSON(c *gin.Context, chat *apicompat.ChatCompletionsResponse, reason string) {
+	for i := range chat.Choices {
+		choice := &chat.Choices[i]
+		msg := choice.Message
+		if isGeminiContentFilterFinishReason(reason) {
+			choice.FinishReason = "content_filter"
+		} else if reason == "MAX_TOKENS" {
+			choice.FinishReason = "length"
+		}
+		if code := geminiChatFailure(reason, len(msg.ToolCalls) > 0 || msg.Refusal != "" || strings.TrimSpace(gjson.ParseBytes(msg.Content).String()) != ""); code != "" {
+			c.JSON(http.StatusBadGateway, gin.H{"error": gin.H{"type": "upstream_error", "code": code, "message": "Gemini response did not complete (" + code + ")."}})
+			return
+		}
+	}
+	c.JSON(http.StatusOK, chat)
 }
 
 func geminiResponseToChatCompletions(
@@ -601,7 +684,21 @@ func (s *GeminiMessagesCompatService) handleOpenAIStreamingResponseFromGemini(
 		return &geminiStreamResult{usage: &usage, firstTokenMs: firstTokenMs, clientDisconnect: clientDisconnect, finished: finishReason != ""}
 	}
 
+	var searchSignature string
 	writeChatChunk := func(chunk apicompat.ChatCompletionsChunk) bool {
+		if searchSignature != "" {
+			for _, choice := range chunk.Choices {
+				attachGeminiSearchSignature(choice.Delta.ToolCalls, searchSignature)
+			}
+		}
+		if isGeminiContentFilterFinishReason(finishReason) {
+			for i := range chunk.Choices {
+				if chunk.Choices[i].FinishReason != nil {
+					filtered := "content_filter"
+					chunk.Choices[i].FinishReason = &filtered
+				}
+			}
+		}
 		sse, err := apicompat.ChatChunkToSSE(chunk)
 		if err != nil {
 			return false
@@ -659,6 +756,10 @@ func (s *GeminiMessagesCompatService) handleOpenAIStreamingResponseFromGemini(
 	}
 
 	emitAnthropicEvent := func(evt *apicompat.AnthropicStreamEvent) bool {
+		searchSignature = ""
+		if block := evt.ContentBlock; block != nil && block.Type == "tool_use" && block.Name == "search_web" {
+			searchSignature = block.Signature
+		}
 		return emitResponsesEvents(apicompat.AnthropicEventToResponsesEvents(evt, anthState))
 	}
 
@@ -733,7 +834,9 @@ func (s *GeminiMessagesCompatService) handleOpenAIStreamingResponseFromGemini(
 							ms := int(time.Since(startTime).Milliseconds())
 							firstTokenMs = &ms
 						}
-						if fr := extractGeminiFinishReason(geminiResp); fr != "" {
+						if opts.protocol == geminiOpenAIProtocolChatCompletions {
+							finishReason = geminiChatTermination(geminiResp, finishReason)
+						} else if fr := extractGeminiFinishReason(geminiResp); fr != "" {
 							finishReason = fr
 						}
 						grounding.Observe(geminiResp)
@@ -837,14 +940,16 @@ func (s *GeminiMessagesCompatService) handleOpenAIStreamingResponseFromGemini(
 									openToolIndex = idx
 									openToolName = name
 									sawToolUse = true
+									signature, _ := part["thoughtSignature"].(string)
 									if emitAnthropicEvent(&apicompat.AnthropicStreamEvent{
 										Type:  "content_block_start",
 										Index: &idx,
 										ContentBlock: &apicompat.AnthropicContentBlock{
-											Type:  "tool_use",
-											ID:    "toolu_" + randomHex(8),
-											Name:  name,
-											Input: json.RawMessage(`{}`),
+											Type:      "tool_use",
+											ID:        "toolu_" + randomHex(8),
+											Name:      name,
+											Signature: signature,
+											Input:     json.RawMessage(`{}`),
 										},
 									}) {
 										return streamResult(), nil
@@ -884,6 +989,14 @@ func (s *GeminiMessagesCompatService) handleOpenAIStreamingResponseFromGemini(
 		}
 	}
 
+	if opts.protocol == geminiOpenAIProtocolChatCompletions {
+		if code := geminiChatFailure(finishReason, sawToolUse || strings.TrimSpace(seenText.seen.String()) != ""); code != "" {
+			_, err := io.WriteString(c.Writer, buildChatStreamErrorSSE(code, "Gemini response did not complete ("+code+").")+"data: [DONE]\n\n")
+			clientDisconnect = err != nil
+			flusher.Flush()
+			return streamResult(), nil
+		}
+	}
 	groundingInfo := grounding.Build()
 	if groundingInfo != nil {
 		if annotations := geminiGroundingToResponsesAnnotations(groundingInfo, seenText.seen.String()); len(annotations) > 0 {

@@ -30,11 +30,12 @@ func TestAntigravityMalformedFunctionCallNonStreaming(t *testing.T) {
 				svc := newAntigravityCompatService(config.GatewayConfig{MaxLineSize: defaultMaxLineSize}, nil)
 				c, recorder := newAntigravityCompatContext(http.MethodPost, "/v1/responses", nil)
 				resp := &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(tc.frames))}
-				handle := svc.handleResponsesNonStreamingFromAntigravity
+				var err error
 				if protocol == "chat" {
-					handle = svc.handleChatCompletionsNonStreamingFromAntigravity
+					_, err = svc.handleChatCompletionsNonStreamingFromAntigravity(c, resp, time.Now(), "test-model", "gemini-3.1-pro-high")
+				} else {
+					_, err = svc.handleResponsesNonStreamingFromAntigravity(c, resp, time.Now(), "test-model")
 				}
-				_, err := handle(c, resp, time.Now(), "test-model")
 				require.Equal(t, tc.status, recorder.Code)
 				if tc.status == http.StatusBadGateway {
 					require.Error(t, err)

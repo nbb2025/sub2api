@@ -895,7 +895,7 @@ func TestAntigravityCompatEmptyStreamTriggersFailover(t *testing.T) {
 		{
 			name: "chat completions",
 			run: func(svc *AntigravityGatewayService, c *gin.Context, resp *http.Response) (*antigravityStreamResult, error) {
-				return svc.handleChatCompletionsStreamingFromAntigravity(c, resp, time.Now(), "gemini-3.1-pro-high", true)
+				return svc.handleChatCompletionsStreamingFromAntigravity(c, resp, time.Now(), "gemini-3.1-pro-high", "gemini-3.1-pro-high", true)
 			},
 		},
 		{
@@ -938,7 +938,7 @@ func TestAntigravityCompatUsageOnlyStreamTriggersFailover(t *testing.T) {
 		{
 			name: "chat completions",
 			run: func(svc *AntigravityGatewayService, c *gin.Context, resp *http.Response) (*antigravityStreamResult, error) {
-				return svc.handleChatCompletionsStreamingFromAntigravity(c, resp, time.Now(), "gemini-3.1-pro-high", true)
+				return svc.handleChatCompletionsStreamingFromAntigravity(c, resp, time.Now(), "gemini-3.1-pro-high", "gemini-3.1-pro-high", true)
 			},
 		},
 		{
@@ -1046,6 +1046,7 @@ func TestAntigravityCompatChatStreamMapsToolCallAndUsage(t *testing.T) {
 		resp,
 		time.Now(),
 		"gemini-3.1-pro-high",
+		"gemini-3.1-pro-high",
 		true,
 	)
 
@@ -1076,7 +1077,7 @@ func TestAntigravityCompatFirstEventTimeoutTriggersFailover(t *testing.T) {
 	done := make(chan outcome, 1)
 
 	go func() {
-		result, err := svc.handleChatCompletionsStreamingFromAntigravity(c, resp, time.Now(), "gemini-3.1-pro-high", false)
+		result, err := svc.handleChatCompletionsStreamingFromAntigravity(c, resp, time.Now(), "gemini-3.1-pro-high", "gemini-3.1-pro-high", false)
 		done <- outcome{result: result, err: err}
 	}()
 
@@ -1113,7 +1114,7 @@ func TestAntigravityCompatClientDisconnectDrainsUsage(t *testing.T) {
 		Body:       io.NopCloser(strings.NewReader(body)),
 	}
 
-	result, err := svc.handleChatCompletionsStreamingFromAntigravity(c, resp, time.Now(), "gemini-3.1-pro-high", false)
+	result, err := svc.handleChatCompletionsStreamingFromAntigravity(c, resp, time.Now(), "gemini-3.1-pro-high", "gemini-3.1-pro-high", false)
 
 	require.NoError(t, err)
 	require.NotNil(t, result)
@@ -1178,7 +1179,7 @@ func TestAntigravityCompatPreContentKeepalive(t *testing.T) {
 		adapter antigravityCompatStreamAdapter
 		want    string
 	}{
-		{"chat completions", newAntigravityChatStreamAdapter("gemini-3.1-pro", false), "data: "},
+		{"chat completions", newAntigravityChatStreamAdapter("gemini-3.1-pro", "gemini-3.1-pro", false), "data: "},
 		{"responses", newAntigravityResponsesStreamAdapter("gemini-3.1-pro"), "event: "},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
@@ -1217,7 +1218,9 @@ func TestAntigravityCompatHandlerPreContentKeepalive(t *testing.T) {
 		line    string
 		want    string
 	}{
-		{"silent chat", func() antigravityCompatStreamAdapter { return newAntigravityChatStreamAdapter("gemini-3.1-pro", false) }, "", `"upstream_error"`},
+		{"silent chat", func() antigravityCompatStreamAdapter {
+			return newAntigravityChatStreamAdapter("gemini-3.1-pro", "gemini-3.1-pro", false)
+		}, "", `"upstream_error"`},
 		{"signature-only responses", func() antigravityCompatStreamAdapter { return newAntigravityResponsesStreamAdapter("gemini-3.1-pro") }, `data: {"response":{"candidates":[{"content":{"parts":[{"thoughtSignature":"sig","text":""}]}}]}}` + "\n\n", "event: error"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
@@ -1380,7 +1383,7 @@ func TestAntigravityCompatEmptyAfterKeepaliveReportsStreamError(t *testing.T) {
 		adapter antigravityCompatStreamAdapter
 		want    string
 	}{
-		{"chat completions", newAntigravityChatStreamAdapter("gemini-3.1-pro", false), `"upstream_error"`},
+		{"chat completions", newAntigravityChatStreamAdapter("gemini-3.1-pro", "gemini-3.1-pro", false), `"upstream_error"`},
 		{"responses", newAntigravityResponsesStreamAdapter("gemini-3.1-pro"), "event: error"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {

@@ -563,7 +563,7 @@ func (s *GeminiMessagesCompatService) Forward(ctx context.Context, c *gin.Contex
 	if geminiImageGenerationDenied(c, geminiReq, originalModel, mappedModel) {
 		return nil, s.writeClaudeError(c, http.StatusBadRequest, "invalid_request_error", ImageGenerationPermissionMessage())
 	}
-	geminiReq = ensureGeminiFunctionCallThoughtSignatures(geminiReq)
+	geminiReq = prepareGeminiFunctionTurns(geminiReq)
 	includeThoughts := (req.Stream || renderWithAntigravity) && claudeRequestEnablesThinking(body)
 	geminiReq = applyGeminiCompatThinkingConfig(geminiReq, body, mappedModel, includeThoughts)
 	originalClaudeBody := body
@@ -1142,7 +1142,7 @@ func (s *GeminiMessagesCompatService) ForwardNative(ctx context.Context, c *gin.
 	// `thoughtSignature` to avoid frequent INVALID_ARGUMENT 400s. Skip Claude models, which reject
 	// Gemini's dummy thoughtSignature.
 	if !isClaudeModelName(mappedModel) {
-		body = ensureGeminiFunctionCallThoughtSignatures(body)
+		body = prepareGeminiFunctionTurns(body)
 	}
 
 	proxyURL := ""
@@ -3607,7 +3607,7 @@ func nextGeminiDailyResetUnix() *int64 {
 	return &ts
 }
 
-func ensureGeminiFunctionCallThoughtSignatures(body []byte) []byte {
+func prepareGeminiFunctionTurns(body []byte) []byte {
 	// Fast path: only run when functionCall is present.
 	if !bytes.Contains(body, []byte(`"functionCall"`)) {
 		return body
@@ -3623,7 +3623,7 @@ func ensureGeminiFunctionCallThoughtSignatures(body []byte) []byte {
 		return body
 	}
 
-	modified := false
+	modified := normalizeGeminiHostedSearch(payload, contentsAny)
 	for _, c := range contentsAny {
 		cm, ok := c.(map[string]any)
 		if !ok {

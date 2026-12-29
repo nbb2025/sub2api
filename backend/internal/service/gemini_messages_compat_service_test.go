@@ -1091,7 +1091,7 @@ func TestEnsureGeminiFunctionCallThoughtSignatures_InsertsWhenMissing(t *testing
 		},
 	}
 	b, _ := json.Marshal(geminiReq)
-	out := ensureGeminiFunctionCallThoughtSignatures(b)
+	out := prepareGeminiFunctionTurns(b)
 	s := string(out)
 	if !strings.Contains(s, "\"thoughtSignature\":\""+geminiDummyThoughtSignature+"\"") {
 		t.Fatalf("expected injected thoughtSignature %q, got: %s", geminiDummyThoughtSignature, s)

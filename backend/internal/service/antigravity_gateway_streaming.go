@@ -18,9 +18,10 @@ import (
 )
 
 type antigravityStreamResult struct {
-	usage            *ClaudeUsage
-	firstTokenMs     *int
-	clientDisconnect bool // 客户端是否在流式传输过程中断开
+	usage              *ClaudeUsage
+	geminiFinishReason string
+	firstTokenMs       *int
+	clientDisconnect   bool // 客户端是否在流式传输过程中断开
 }
 
 func (s *AntigravityGatewayService) observeAntigravityGeminiSSELine(c *gin.Context, line string) {
@@ -795,6 +796,7 @@ func (s *AntigravityGatewayService) collectClaudeStreamResponse(c *gin.Context, 
 	var lastWithParts map[string]any
 	var collectedParts []map[string]any // 收集所有 parts（包括 text、thinking、functionCall、inlineData 等）
 	var meaningfulResponse bool
+	var geminiFinishReason string
 
 	type scanEvent struct {
 		line string
@@ -895,6 +897,9 @@ func (s *AntigravityGatewayService) collectClaudeStreamResponse(c *gin.Context, 
 			}
 
 			// 最后的错误帧可能没有 parts，必须在聚合选择前保留失败原因。
+			if strings.HasPrefix(strings.ToLower(originalModel), "gemini-") {
+				geminiFinishReason = geminiChatTermination(parsed, geminiFinishReason)
+			}
 			if extractGeminiFinishReason(parsed) == "MALFORMED_FUNCTION_CALL" {
 				return nil, nil, antigravity.ErrMalformedFunctionCall
 			}
@@ -971,7 +976,7 @@ returnResponse:
 		usage = cumulativeUsage
 	}
 
-	return claudeResp, &antigravityStreamResult{usage: usage, firstTokenMs: firstTokenMs}, nil
+	return claudeResp, &antigravityStreamResult{usage: usage, firstTokenMs: firstTokenMs, geminiFinishReason: geminiFinishReason}, nil
 }
 
 // handleClaudeStreamToNonStreaming 收集上游流式响应，转换为 Claude 非流式格式返回

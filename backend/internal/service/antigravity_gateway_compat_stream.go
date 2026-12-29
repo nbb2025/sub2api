@@ -25,9 +25,13 @@ type antigravityCompatStreamAdapter interface {
 type antigravityChatStreamAdapter struct {
 	anthropicState *apicompat.AnthropicEventToResponsesState
 	chatState      *apicompat.ResponsesEventToChatState
+	gemini         bool
+	finishReason   string
+	visible        bool
+	failed         bool
 }
 
-func newAntigravityChatStreamAdapter(model string, includeUsage bool) *antigravityChatStreamAdapter {
+func newAntigravityChatStreamAdapter(model, mappedModel string, includeUsage bool) *antigravityChatStreamAdapter {
 	anthropicState := apicompat.NewAnthropicEventToResponsesState()
 	anthropicState.Model = model
 	chatState := apicompat.NewResponsesEventToChatState()
@@ -36,23 +40,48 @@ func newAntigravityChatStreamAdapter(model string, includeUsage bool) *antigravi
 	return &antigravityChatStreamAdapter{
 		anthropicState: anthropicState,
 		chatState:      chatState,
+		gemini:         strings.HasPrefix(strings.ToLower(mappedModel), "gemini-"),
 	}
 }
 
+// The Claude/Responses bridge can turn a refusal, invalid tool invocation
+// or premature EOF into end_turn. Retain the original Gemini stop across it.
+// Skip normal deltas, which can contain large media parts.
+func (a *antigravityChatStreamAdapter) observeGemini(line string) {
+	if !a.gemini {
+		return
+	}
+	if !strings.Contains(line, `"finishReason"`) && !strings.Contains(line, `"blockReason"`) &&
+		!strings.Contains(line, `"blocked"`) && !strings.Contains(line, `"error"`) {
+		return
+	}
+	payload, ok := strings.CutPrefix(strings.TrimSpace(line), "data:")
+	var frame map[string]any
+	if !ok || json.Unmarshal([]byte(payload), &frame) != nil {
+		return
+	}
+	if inner, ok := frame["response"].(map[string]any); ok && frame["error"] == nil {
+		frame = inner
+	}
+	a.finishReason = geminiChatTermination(frame, a.finishReason)
+}
+
 func (a *antigravityChatStreamAdapter) Emit(event *apicompat.AnthropicStreamEvent, writer *antigravityClientWriter) {
+	var signature string
+	if block := event.ContentBlock; a.gemini && block != nil && block.Type == "tool_use" && block.Name == "search_web" {
+		signature = block.Signature
+	}
 	for _, responseEvent := range apicompat.AnthropicEventToResponsesEvents(event, a.anthropicState) {
-		a.emitResponseEvent(&responseEvent, writer)
+		a.emitResponseEvent(&responseEvent, writer, signature)
 	}
 }
 
 func (a *antigravityChatStreamAdapter) Finalize(writer *antigravityClientWriter) {
 	for _, responseEvent := range apicompat.FinalizeAnthropicResponsesStream(a.anthropicState) {
-		a.emitResponseEvent(&responseEvent, writer)
+		a.emitResponseEvent(&responseEvent, writer, "")
 	}
 	for _, chunk := range apicompat.FinalizeResponsesChatStream(a.chatState) {
-		if data, err := apicompat.ChatChunkToSSE(chunk); err == nil {
-			writer.Write([]byte(data))
-		}
+		a.writeChunk(chunk, writer)
 	}
 	writer.Write([]byte("data: [DONE]\n\n"))
 }
@@ -61,11 +90,42 @@ func (a *antigravityChatStreamAdapter) WriteError(writer *antigravityClientWrite
 	writer.Fprintf("data: {\"error\":{\"message\":%q,\"type\":\"upstream_error\"}}\n\n", reason)
 }
 
-func (a *antigravityChatStreamAdapter) emitResponseEvent(event *apicompat.ResponsesStreamEvent, writer *antigravityClientWriter) {
+func (a *antigravityChatStreamAdapter) emitResponseEvent(event *apicompat.ResponsesStreamEvent, writer *antigravityClientWriter, signature string) {
 	for _, chunk := range apicompat.ResponsesEventToChatChunks(event, a.chatState) {
-		if data, err := apicompat.ChatChunkToSSE(chunk); err == nil {
-			writer.Write([]byte(data))
+		for _, choice := range chunk.Choices {
+			attachGeminiSearchSignature(choice.Delta.ToolCalls, signature)
 		}
+		a.writeChunk(chunk, writer)
+	}
+}
+
+func (a *antigravityChatStreamAdapter) writeChunk(chunk apicompat.ChatCompletionsChunk, writer *antigravityClientWriter) {
+	if a.failed {
+		return
+	}
+	if a.gemini {
+		for _, choice := range chunk.Choices {
+			delta := choice.Delta
+			if len(delta.ToolCalls) > 0 || (delta.Content != nil && strings.TrimSpace(*delta.Content) != "") {
+				a.visible = true
+			}
+			if choice.FinishReason == nil {
+				continue
+			}
+			if code := geminiChatFailure(a.finishReason, a.visible); code != "" {
+				a.failed = true
+				writer.Write([]byte(buildChatStreamErrorSSE(code, "Gemini response did not complete ("+code+").")))
+				return
+			}
+			if isGeminiContentFilterFinishReason(a.finishReason) {
+				*choice.FinishReason = "content_filter"
+			} else if a.finishReason == "MAX_TOKENS" {
+				*choice.FinishReason = "length"
+			}
+		}
+	}
+	if data, err := apicompat.ChatChunkToSSE(chunk); err == nil {
+		writer.Write([]byte(data))
 	}
 }
 
@@ -152,11 +212,19 @@ func (s *antigravityCompatStreamSession) consume(line string) {
 			s.cumulativeUsage = observed
 		}
 	}
-	claudeEvents := s.processor.ProcessLine(strings.TrimRight(line, "\r\n"))
-	if len(claudeEvents) == 0 {
-		return
+	chat, isChat := s.adapter.(*antigravityChatStreamAdapter)
+	if isChat {
+		chat.observeGemini(line)
 	}
-	s.consumeClaudeEvents(claudeEvents)
+	claudeEvents := s.processor.ProcessLine(strings.TrimRight(line, "\r\n"))
+	if len(claudeEvents) > 0 {
+		s.consumeClaudeEvents(claudeEvents)
+	}
+	// A provider decision with no generated text is not an empty transport.
+	// Flush it after handling visible parts, without inventing a first token.
+	if !s.meaningfulData && isChat && chat.finishReason != "" {
+		s.flushPendingEvents()
+	}
 }
 
 func (s *antigravityCompatStreamSession) hasMeaningfulData() bool {
@@ -264,9 +332,13 @@ func (s *antigravityCompatStreamSession) emitOrBuffer(event apicompat.AnthropicS
 		return
 	}
 
-	s.meaningfulData = true
 	ms := int(time.Since(s.startTime).Milliseconds())
 	s.firstTokenMs = &ms
+	s.flushPendingEvents()
+}
+
+func (s *antigravityCompatStreamSession) flushPendingEvents() {
+	s.meaningfulData = true
 	for i := range s.pendingEvents {
 		s.adapter.Emit(&s.pendingEvents[i], s.writer)
 	}
@@ -623,15 +695,15 @@ func (s *AntigravityGatewayService) handleChatCompletionsStreamingFromAntigravit
 	c *gin.Context,
 	resp *http.Response,
 	startTime time.Time,
-	originalModel string,
+	originalModel, mappedModel string,
 	includeUsage bool,
 ) (*antigravityStreamResult, error) {
 	return s.handleAntigravityCompatStreamAfterHeaders(
 		c,
 		resp,
 		startTime,
-		originalModel,
-		newAntigravityChatStreamAdapter(originalModel, includeUsage),
+		mappedModel,
+		newAntigravityChatStreamAdapter(originalModel, mappedModel, includeUsage),
 		"antigravity chat completions stream",
 	)
 }

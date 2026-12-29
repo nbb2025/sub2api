@@ -945,6 +945,8 @@ type ChatToolCall struct {
 	ID       string           `json:"id,omitempty"`
 	Type     string           `json:"type,omitempty"` // "function"
 	Function ChatFunctionCall `json:"function"`
+	// Provider-specific function metadata, e.g. Google's opaque thought signature.
+	ExtraContent json.RawMessage `json:"extra_content,omitempty"`
 }
 
 // ChatFunctionCall contains the function name and arguments.

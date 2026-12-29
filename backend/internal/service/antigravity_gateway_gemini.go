@@ -150,7 +150,7 @@ func (s *AntigravityGatewayService) ForwardGemini(ctx context.Context, c *gin.Co
 	baseInjectedBody := ensureGeminiFunctionCallIDs(injectedBody)
 	injectedBody = baseInjectedBody
 	if !isClaudeModelName(mappedModel) {
-		injectedBody = ensureGeminiFunctionCallThoughtSignatures(baseInjectedBody)
+		injectedBody = prepareGeminiFunctionTurns(baseInjectedBody)
 	}
 
 	// 包装请求
@@ -216,7 +216,7 @@ func (s *AntigravityGatewayService) ForwardGemini(ctx context.Context, c *gin.Co
 
 				fallbackBody := baseInjectedBody
 				if !isClaudeModelName(fallbackModel) {
-					fallbackBody = ensureGeminiFunctionCallThoughtSignatures(baseInjectedBody)
+					fallbackBody = prepareGeminiFunctionTurns(baseInjectedBody)
 				}
 				fallbackWrapped, err := s.wrapV1InternalRequest(projectID, fallbackModel, fallbackBody)
 				if err == nil {

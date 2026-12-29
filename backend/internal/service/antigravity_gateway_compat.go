@@ -93,7 +93,16 @@ func (s *AntigravityGatewayService) ForwardAsChatCompletions(
 		return nil, fmt.Errorf("marshal anthropic request: %w", err)
 	}
 	mappedModel := s.getAntigravityCompatMappedModel(account, request.Model, claudeBody, (*antigravity.ThinkingConfig)(claudeRequest.Thinking))
-	if !strings.HasPrefix(strings.ToLower(mappedModel), "gemini-") {
+	// A public alias may resolve to Gemini or Claude. Only the actual
+	// Gemini target may receive Google's signature from a paired search.
+	if strings.HasPrefix(strings.ToLower(mappedModel), "gemini-") {
+		if restoreGeminiSearchSignature(&request, claudeRequest) {
+			claudeBody, err = json.Marshal(claudeRequest)
+			if err != nil {
+				return nil, fmt.Errorf("marshal signed search turn: %w", err)
+			}
+		}
+	} else {
 		if _, err := apicompat.ChatCompletionsToResponses(&request); err != nil {
 			if writeChatInputAudioValidationError(c, err) {
 				return nil, err
@@ -339,7 +348,7 @@ func (s *AntigravityGatewayService) buildAntigravityCompatGeminiBody(
 		if err != nil {
 			return nil, err
 		}
-		body = ensureGeminiFunctionCallThoughtSignatures(body)
+		body = prepareGeminiFunctionTurns(body)
 		includeThoughts := claudeRequest != nil && claudeRequest.Stream
 		if s.settingService != nil && s.settingService.cfg != nil && s.settingService.cfg.Gateway.AntigravityGeminiOmitIncludeThoughts {
 			includeThoughts = false
@@ -498,6 +507,7 @@ func (s *AntigravityGatewayService) consumeAntigravityCompatSuccess(
 				resp,
 				call.request.startTime,
 				call.request.originalModel,
+				call.billingModel,
 				call.request.includeUsage,
 			)
 		}
@@ -505,7 +515,7 @@ func (s *AntigravityGatewayService) consumeAntigravityCompatSuccess(
 	}
 
 	if call.request.protocol == antigravityCompatChatCompletions {
-		return s.handleChatCompletionsNonStreamingFromAntigravity(c, resp, call.request.startTime, call.request.originalModel)
+		return s.handleChatCompletionsNonStreamingFromAntigravity(c, resp, call.request.startTime, call.request.originalModel, call.billingModel)
 	}
 	return s.handleResponsesNonStreamingFromAntigravity(c, resp, call.request.startTime, call.request.originalModel)
 }
@@ -640,13 +650,13 @@ func (s *AntigravityGatewayService) handleChatCompletionsNonStreamingFromAntigra
 	c *gin.Context,
 	resp *http.Response,
 	startTime time.Time,
-	originalModel string,
+	originalModel, mappedModel string,
 ) (*antigravityStreamResult, error) {
-	claudeResponse, result, err := s.collectClaudeStreamResponse(c, resp, startTime, originalModel)
+	claudeResponse, result, err := s.collectClaudeStreamResponse(c, resp, startTime, mappedModel)
 	if err != nil {
 		return nil, s.mapAntigravityCompatCollectionError(c, err)
 	}
-	if isClaudeModelName(originalModel) {
+	if isClaudeModelName(mappedModel) {
 		var usage *ClaudeUsage
 		if result != nil {
 			usage = result.usage
@@ -658,7 +668,18 @@ func (s *AntigravityGatewayService) handleChatCompletionsNonStreamingFromAntigra
 		return nil, s.writeAntigravityCompatError(c, http.StatusBadGateway, "upstream_error", "Failed to parse upstream response")
 	}
 	responsesResponse := apicompat.AnthropicToResponsesResponse(&anthropicResponse)
-	c.JSON(http.StatusOK, apicompat.ResponsesToChatCompletions(responsesResponse, originalModel))
+	chat := apicompat.ResponsesToChatCompletions(responsesResponse, originalModel)
+	if strings.HasPrefix(strings.ToLower(mappedModel), "gemini-") && len(chat.Choices) == 1 {
+		for _, block := range anthropicResponse.Content {
+			if block.Type == "tool_use" && block.Name == "search_web" {
+				attachGeminiSearchSignature(chat.Choices[0].Message.ToolCalls, block.Signature)
+				break
+			}
+		}
+		finishGeminiChatJSON(c, chat, result.geminiFinishReason)
+		return result, nil
+	}
+	c.JSON(http.StatusOK, chat)
 	return result, nil
 }
 
