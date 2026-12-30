@@ -741,6 +741,35 @@ func TestAntigravityCompatResponsesCodexWebSearchMixedWithFunctionsDropsBuiltins
 	require.False(t, gjson.GetBytes(requestBody, "request.toolConfig.includeServerSideToolInvocations").Exists())
 }
 
+func TestAntigravityCompatResponsesOutputLimit(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	for _, tc := range []struct {
+		name, model, fields string
+		want                int64
+	}{
+		{"gemini omitted", "gemini-3.1-pro-high", "", 0},
+		{"gemini above Claude ceiling", "gemini-3.1-pro-high", `,"max_output_tokens":65000`, 65000},
+		{"gemini legacy", "gemini-3.1-pro-high", `,"max_tokens":16`, 16},
+		{"gemini high", "gemini-3.1-pro-high", `,"reasoning":{"effort":"high"},"max_output_tokens":4096`, 4096},
+		{"claude omitted", "claude-sonnet-4-6", "", 64000},
+		{"claude explicit", "claude-sonnet-4-6", `,"max_output_tokens":4096`, 4096},
+		{"claude ceiling", "claude-sonnet-4-6", `,"max_output_tokens":128000`, 64000},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			upstream := &queuedHTTPUpstreamStub{responses: []*http.Response{antigravityCompatSuccessResponse()}}
+			svc := newAntigravityCompatService(config.GatewayConfig{MaxLineSize: defaultMaxLineSize}, upstream)
+			body := []byte(`{"input":"hi","model":"` + tc.model + `"` + tc.fields + `}`)
+			c, _ := newAntigravityCompatContext(http.MethodPost, "/v1/responses", body)
+			_, err := svc.ForwardAsResponses(t.Context(), c, newAntigravityCompatAccount(AccountTypeOAuth), body, nil)
+			require.NoError(t, err)
+			require.Len(t, upstream.requestBodies, 1)
+			limit := gjson.GetBytes(upstream.requestBodies[0], "request.generationConfig.maxOutputTokens")
+			require.Equal(t, tc.want != 0, limit.Exists(), limit.Raw)
+			require.Equal(t, tc.want, limit.Int())
+		})
+	}
+}
+
 func TestAntigravityCompatPreservesChatTokenLimit(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	tests := []struct {
@@ -748,6 +777,11 @@ func TestAntigravityCompatPreservesChatTokenLimit(t *testing.T) {
 		body string
 		want int64
 	}{
+		{
+			name: "no Messages default for Gemini",
+			body: `{"model":"gemini-3.1-pro-high","messages":[{"role":"user","content":"ok"}]}`,
+			want: 0,
+		},
 		{
 			name: "legacy max_tokens below bridge floor",
 			body: `{"model":"gemini-3.1-pro-high","messages":[{"role":"user","content":"ok"}],"max_tokens":8}`,

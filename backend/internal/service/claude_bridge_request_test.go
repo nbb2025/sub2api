@@ -21,16 +21,16 @@ func TestClaudeBridgeEffortAliases(t *testing.T) {
 	} {
 		body := []byte(`{` + fields + `}`)
 		req := &apicompat.ResponsesRequest{Model: "claude-opus-4-8", Input: json.RawMessage(`"hello"`)}
-		_, err := convertClaudeBridgeRequest(req, body)
+		_, err := convertClaudeBridgeRequest(nil, req, body)
 		require.ErrorContains(t, err, "reasoning effort", fields)
 		req.Reasoning = &apicompat.ResponsesReasoning{Effort: "none"}
-		out, err := convertClaudeBridgeRequest(req, body)
+		out, err := convertClaudeBridgeRequest(nil, req, body)
 		require.NoError(t, err, fields)
 		require.Equal(t, "disabled", out.Thinking.Type)
 		require.Nil(t, out.OutputConfig)
 	}
 	req := &apicompat.ResponsesRequest{Model: "another-provider", Input: json.RawMessage(`"hello"`)}
-	out, err := convertClaudeBridgeRequest(req, []byte(`{"reasoning_effort":"none"}`))
+	out, err := convertClaudeBridgeRequest(nil, req, []byte(`{"reasoning_effort":"none"}`))
 	require.NoError(t, err)
 	require.Nil(t, out.Thinking)
 }

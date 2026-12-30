@@ -22,6 +22,7 @@ func TestClaudeResponsesBridgeOutputLimits(t *testing.T) {
 			name, fields string
 			want         int64
 		}{
+			{"omitted", `"input":"hi"`, 32768},
 			{"native", `"input":"hi","max_output_tokens":4`, 4},
 			{"completion", `"input":"hi","max_completion_tokens":32`, 32},
 			{"tokens", `"input":"hi","max_tokens":512`, 512},

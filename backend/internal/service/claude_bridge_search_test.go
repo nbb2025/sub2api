@@ -18,7 +18,7 @@ func TestClaudeBridgeWebSearchDomainFilters(t *testing.T) {
 		{`"web_search_options":{"filters":{"allowed_domains":["example.com","example.org/docs"]}}`, "allowed_domains"},
 	} {
 		req := &apicompat.ResponsesRequest{Input: json.RawMessage(`"hi"`), Model: "claude-sonnet-5-6", Tools: []apicompat.ResponsesTool{{Type: "function", Name: "look_up"}, {Type: "web_search"}}}
-		out, err := convertClaudeBridgeRequest(req, []byte(`{`+tc.fields+`}`))
+		out, err := convertClaudeBridgeRequest(nil, req, []byte(`{`+tc.fields+`}`))
 		require.NoError(t, err)
 		raw, err := json.Marshal(out)
 		require.NoError(t, err)
@@ -33,7 +33,7 @@ func TestClaudeBridgeWebSearchDomainFilters(t *testing.T) {
 		`"filters":{"bogus":["example.com"]}`,
 	} {
 		req := &apicompat.ResponsesRequest{Input: json.RawMessage(`"hi"`), Model: "claude-opus-4-8", Tools: []apicompat.ResponsesTool{{Type: "web_search"}}}
-		out, err := convertClaudeBridgeRequest(req, []byte(`{"tools":[{"type":"web_search",`+part+`}]}`))
+		out, err := convertClaudeBridgeRequest(nil, req, []byte(`{"tools":[{"type":"web_search",`+part+`}]}`))
 		require.ErrorContains(t, err, "web search", part)
 		require.Nil(t, out)
 	}
@@ -54,7 +54,7 @@ func TestClaudeBridgeWebSearchExplicitLocationOnly(t *testing.T) {
 		} else {
 			require.NoError(t, json.Unmarshal(body, &req))
 		}
-		out, err := convertClaudeBridgeRequest(&req, body)
+		out, err := convertClaudeBridgeRequest(nil, &req, body)
 		require.NoError(t, err)
 		require.Len(t, out.Tools, 1)
 		require.JSONEq(t, flat, string(out.Tools[0].UserLocation))
@@ -64,7 +64,7 @@ func TestClaudeBridgeWebSearchExplicitLocationOnly(t *testing.T) {
 		var req apicompat.ResponsesRequest
 		body := []byte(`{"model":"claude-opus-5-6","input":"hi","tools":[{"type":"web_search","user_location":` + raw + `}]}`)
 		require.NoError(t, json.Unmarshal(body, &req))
-		out, err := convertClaudeBridgeRequest(&req, body)
+		out, err := convertClaudeBridgeRequest(nil, &req, body)
 		if raw == "null" {
 			require.NoError(t, err)
 			require.Empty(t, out.Tools[0].UserLocation)

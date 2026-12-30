@@ -1713,9 +1713,10 @@ func (h *GatewayHandler) compositeAvailableModels(ctx context.Context, groupID *
 func writeCompositeMediaModels(c *gin.Context, key *service.APIKey, ids []string, profiles map[string]service.VideoLTCapabilities) {
 	type entry struct {
 		claude.Model
-		ThinkingLevels []string                     `json:"thinking_levels,omitzero"`
-		OwnedBy        string                       `json:"owned_by,omitempty"`
-		Video          *service.VideoLTCapabilities `json:"video_capabilities,omitempty"`
+		ThinkingLevels  []string                     `json:"thinking_levels,omitzero"`
+		OwnedBy         string                       `json:"owned_by,omitempty"`
+		Video           *service.VideoLTCapabilities `json:"video_capabilities,omitempty"`
+		MaxOutputTokens int                          `json:"max_output_tokens,omitempty"`
 	}
 	var group *service.Group
 	if key != nil {
@@ -1728,6 +1729,7 @@ func writeCompositeMediaModels(c *gin.Context, key *service.APIKey, ids []string
 			item.OwnedBy, item.Video = service.PlatformHFsyAPI, &v
 		} else {
 			item.ThinkingLevels = service.CatalogThinkingLevels(id, group)
+			item.MaxOutputTokens = service.CatalogOutputTokens(id)
 		}
 		items = append(items, item)
 	}
@@ -1767,6 +1769,7 @@ type grokReasoningEffortOption struct {
 
 type grokModelListItem struct {
 	xai.Model
+	MaxOutputTokens         int                         `json:"max_output_tokens,omitempty"`
 	SupportsReasoningEffort bool                        `json:"supportsReasoningEffort,omitempty"`
 	ReasoningEffort         string                      `json:"reasoningEffort,omitempty"`
 	ReasoningEfforts        []grokReasoningEffortOption `json:"reasoningEfforts,omitempty"`
@@ -1790,7 +1793,7 @@ func writeGrokModelsList(c *gin.Context, modelIDs []string) {
 				DisplayName: modelID,
 			}
 		}
-		item := grokModelListItem{Model: model}
+		item := grokModelListItem{Model: model, MaxOutputTokens: service.CatalogOutputTokens(modelID)}
 		if grokModelSupportsConfigurableReasoning(modelID) {
 			item.SupportsReasoningEffort = true
 			item.ReasoningEffort = "high"

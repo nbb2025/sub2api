@@ -251,7 +251,7 @@ func TestChatReasoningDetails_KeepExplicitClaudeOutputLimit(t *testing.T) {
 	cfg.Gateway.MinOutputTokens = 128
 	converted, err := chatCompletionsForAnthropic(cfg, &chat, model)
 	require.NoError(t, err)
-	out, err := convertClaudeBridgeRequest(converted, body)
+	out, err := convertClaudeBridgeRequest(nil, converted, body)
 	require.NoError(t, err)
 	sent, err := json.Marshal(out)
 	require.NoError(t, err)

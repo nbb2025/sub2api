@@ -8,6 +8,7 @@ import (
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/claude"
 	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/geminicli"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/openai"
 	middleware2 "github.com/Wei-Shaw/sub2api/internal/server/middleware"
 	"github.com/Wei-Shaw/sub2api/internal/service"
@@ -75,7 +76,7 @@ func writeModelCatalogResponse(c *gin.Context, models any, persistent map[string
 	if key, ok := middleware2.GetAPIKeyFromContext(c); ok && key != nil {
 		group = key.Group
 	}
-	response := gin.H{"object": "list", "data": modelListWithThinkingLevels(models, group, persistent)}
+	response := gin.H{"object": "list", "data": modelListWithCapabilities(models, group, persistent, service.CatalogOutputTokens)}
 	if c.Param("model") == "" {
 		c.JSON(http.StatusOK, response)
 		return
@@ -88,29 +89,41 @@ func writeModelCatalogResponse(c *gin.Context, models any, persistent map[string
 	writeRetrievedModel(c, body)
 }
 
-// Decorate only these two wire formats. Leave global default slices and other
-// providers' model shapes untouched, including for single-model retrieval.
-func modelListWithThinkingLevels(models any, group *service.Group, persistent map[string]bool) any {
+// Enrich only the IDs already selected by the group and channel filters.
+// Preserve the native fields and leave the shared default slices untouched.
+func modelListWithCapabilities(models any, group *service.Group, persistent map[string]bool, outputLimit func(string) int) any {
 	switch items := models.(type) {
 	case []openai.Model:
 		type item struct {
 			openai.Model
 			SupportsPersistent bool     `json:"supports_persistent,omitempty"`
+			MaxOutputTokens    int      `json:"max_output_tokens,omitempty"`
 			ThinkingLevels     []string `json:"thinking_levels,omitzero"`
 		}
 		out := make([]item, len(items))
 		for i, model := range items {
-			out[i] = item{model, persistent[model.ID], service.CatalogThinkingLevels(model.ID, group)}
+			out[i] = item{model, persistent[model.ID], outputLimit(model.ID), service.CatalogThinkingLevels(model.ID, group)}
 		}
 		return out
 	case []claude.Model:
 		type item struct {
 			claude.Model
-			ThinkingLevels []string `json:"thinking_levels,omitzero"`
+			MaxOutputTokens int      `json:"max_output_tokens,omitempty"`
+			ThinkingLevels  []string `json:"thinking_levels,omitzero"`
 		}
 		out := make([]item, len(items))
 		for i, model := range items {
-			out[i] = item{model, service.CatalogThinkingLevels(model.ID, group)}
+			out[i] = item{model, outputLimit(model.ID), service.CatalogThinkingLevels(model.ID, group)}
+		}
+		return out
+	case []geminicli.Model:
+		type item struct {
+			geminicli.Model
+			MaxOutputTokens int `json:"max_output_tokens,omitempty"`
+		}
+		out := make([]item, len(items))
+		for i, model := range items {
+			out[i] = item{model, outputLimit(model.ID)}
 		}
 		return out
 	}

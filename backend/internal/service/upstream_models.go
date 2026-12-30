@@ -611,12 +611,12 @@ func (s *AccountTestService) fetchModelsDevRegistry(ctx context.Context, account
 	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
 		return nil, fmt.Errorf("model metadata registry returned HTTP %d", resp.StatusCode)
 	}
-	body, err := io.ReadAll(io.LimitReader(resp.Body, upstreamModelsBodyLimit+1))
+	body, err := io.ReadAll(io.LimitReader(resp.Body, modelsDevBodyLimit+1))
 	if err != nil {
 		return nil, err
 	}
-	if int64(len(body)) > upstreamModelsBodyLimit {
-		return nil, fmt.Errorf("model metadata registry response exceeds %d bytes", upstreamModelsBodyLimit)
+	if len(body) > modelsDevBodyLimit {
+		return nil, fmt.Errorf("model metadata registry response exceeds %d bytes", modelsDevBodyLimit)
 	}
 	var registry map[string]modelsDevProvider
 	if err := json.Unmarshal(body, &registry); err != nil {
@@ -747,6 +747,8 @@ func matchModelsDevProviderByKnownHost(registry map[string]modelsDevProvider, ac
 	switch host {
 	case "api.anthropic.com":
 		providerID = "anthropic"
+	case "generativelanguage.googleapis.com":
+		providerID = "google"
 	case "api.openai.com", "chatgpt.com":
 		providerID = "openai"
 	case "opencode.ai":

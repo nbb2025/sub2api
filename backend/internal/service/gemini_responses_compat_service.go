@@ -42,6 +42,7 @@ func (s *GeminiMessagesCompatService) ForwardAsResponses(
 ) (*ForwardResult, error) {
 	startTime := time.Now()
 
+	ingress := body
 	normalizedBody, normalized, err := normalizeOpenAIResponsesLegacyIngressWithConfig(s.cfg, body)
 	if err != nil {
 		return nil, s.writeGeminiResponsesError(c, http.StatusBadRequest, "invalid_request_error", "", "", err.Error())
@@ -84,7 +85,10 @@ func (s *GeminiMessagesCompatService) ForwardAsResponses(
 	originalModel := responsesReq.Model
 	clientStream := responsesReq.Stream
 
-	anthropicReq, err := apicompat.ResponsesToAnthropicRequest(&responsesReq)
+	if err := restoreResponsesLimit(&responsesReq, ingress); err != nil {
+		return nil, s.writeGeminiResponsesError(c, http.StatusBadRequest, "invalid_request_error", "", "", err.Error())
+	}
+	anthropicReq, err := messagesForGoogleBridge(&responsesReq)
 	if err != nil {
 		return nil, s.writeGeminiResponsesError(c, http.StatusBadRequest, "invalid_request_error", "", "", err.Error())
 	}

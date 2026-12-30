@@ -94,9 +94,9 @@ func (s *GatewayService) ForwardAsResponses(
 		return nil, err
 	}
 	responsesReq.Model = mappedModel
-	anthropicReq, err := convertClaudeResponsesBridgeRequest(&responsesReq, originalBody)
+	anthropicReq, err := convertClaudeResponsesBridgeRequest(account, &responsesReq, originalBody)
 	if err != nil {
-		if claude.ThinkingModelID(mappedModel) != "" {
+		if isClaudeOutputTarget(mappedModel) {
 			writeResponsesError(c, http.StatusBadRequest, "invalid_request_error", err.Error())
 		}
 		return nil, fmt.Errorf("convert responses to anthropic: %w", err)

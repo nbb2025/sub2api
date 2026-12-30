@@ -2,11 +2,9 @@ package service
 
 import (
 	"fmt"
-	"strconv"
 	"strings"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/apicompat"
-	"github.com/Wei-Shaw/sub2api/internal/pkg/claude"
 	"github.com/tidwall/gjson"
 )
 
@@ -14,8 +12,8 @@ import (
 // That step targets OpenAI, so it may have imposed its output floor or
 // replaced a native cap with a Chat alias. Other Messages providers retain
 // their own conversion rules.
-func convertClaudeResponsesBridgeRequest(req *apicompat.ResponsesRequest, ingress []byte) (*apicompat.AnthropicRequest, error) {
-	if claude.ThinkingModelID(req.Model) != "" {
+func convertClaudeResponsesBridgeRequest(account *Account, req *apicompat.ResponsesRequest, ingress []byte) (*apicompat.AnthropicRequest, error) {
+	if isClaudeOutputTarget(req.Model) {
 		// Compatibility accounts may strip a catalog-only "none" before
 		// selecting their protocol. For a mapped Claude target, restore an
 		// explicit opt-out before conversion or let the bridge reject it.
@@ -31,26 +29,17 @@ func convertClaudeResponsesBridgeRequest(req *apicompat.ResponsesRequest, ingres
 				req.Reasoning.Effort = "none"
 			}
 		}
-		for _, key := range []string{"max_output_tokens", "max_completion_tokens", "max_tokens"} {
-			raw := gjson.GetBytes(ingress, key)
-			if raw.Type == gjson.Null {
-				continue
-			}
-			n, err := strconv.Atoi(raw.Raw)
-			if raw.Type != gjson.Number || err != nil || n <= 0 {
-				return nil, fmt.Errorf("%s must be a positive integer", key)
-			}
-			req.MaxOutputTokens = &n
-			break
+		if err := restoreResponsesLimit(req, ingress); err != nil {
+			return nil, err
 		}
 	}
-	return convertClaudeBridgeRequest(req, ingress)
+	return convertClaudeBridgeRequest(account, req, ingress)
 }
 
 // Check the original post-policy body only on Chat/Responses -> Claude routes.
 // An explicit "none" must survive the intermediate protocol or fail clearly.
-func convertClaudeBridgeRequest(req *apicompat.ResponsesRequest, body []byte) (*apicompat.AnthropicRequest, error) {
-	if claude.ThinkingModelID(req.Model) == "" {
+func convertClaudeBridgeRequest(account *Account, req *apicompat.ResponsesRequest, body []byte) (*apicompat.AnthropicRequest, error) {
+	if !isClaudeOutputTarget(req.Model) {
 		return apicompat.ResponsesToAnthropicRequest(req)
 	}
 	// Chat's typed converter omits non-positive limits. Reject an explicit
@@ -61,6 +50,12 @@ func convertClaudeBridgeRequest(req *apicompat.ResponsesRequest, body []byte) (*
 				return nil, fmt.Errorf("%s must be a positive integer", key)
 			}
 		}
+		// Keep this default local to the bridge. A reused request must
+		// still report that the caller did not specify an output cap.
+		request := *req
+		budget := defaultBridgeLimit(account, req.Model, claudeCompatOutputTokens)
+		request.MaxOutputTokens = &budget
+		req = &request
 	}
 	var effort string
 	if req.Reasoning != nil {

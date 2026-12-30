@@ -46,10 +46,7 @@ func (s *GeminiMessagesCompatService) ForwardAsChatCompletions(
 	// 历史推理内容不回传给 Gemini：Gemini 的思考连续性由 thoughtSignature 承载。
 	dropChatHistoryReasoning(ccReq.Messages)
 
-	responsesReq, err := apicompat.ChatCompletionsToResponsesForGeminiWithMinOutputTokens(
-		&ccReq,
-		configuredMinOutputTokens(s.cfg),
-	)
+	responsesReq, err := chatForGoogleBridge(&ccReq)
 	if err != nil {
 		if writeChatInputAudioValidationError(c, err) {
 			return nil, err
@@ -57,7 +54,7 @@ func (s *GeminiMessagesCompatService) ForwardAsChatCompletions(
 		return nil, s.writeChatCompletionsError(c, http.StatusBadRequest, "invalid_request_error", err.Error())
 	}
 
-	anthropicReq, err := apicompat.ResponsesToAnthropicRequest(responsesReq)
+	anthropicReq, err := messagesForGoogleBridge(responsesReq)
 	if err != nil {
 		return nil, s.writeChatCompletionsError(c, http.StatusBadRequest, "invalid_request_error", err.Error())
 	}
@@ -94,8 +91,9 @@ func (s *GeminiMessagesCompatService) forwardClaudeBodyAsOpenAI(
 	opts geminiOpenAIForwardOptions,
 ) (*ForwardResult, error) {
 	var req struct {
-		Model  string `json:"model"`
-		Stream bool   `json:"stream"`
+		Model     string `json:"model"`
+		Stream    bool   `json:"stream"`
+		MaxTokens int    `json:"max_tokens"`
 	}
 	if err := json.Unmarshal(claudeBody, &req); err != nil {
 		return nil, s.writeGeminiOpenAIError(c, opts.protocol, http.StatusBadRequest, "invalid_request_error", "Failed to parse request body")
@@ -115,6 +113,14 @@ func (s *GeminiMessagesCompatService) forwardClaudeBodyAsOpenAI(
 	}
 	if geminiImageGenerationDenied(c, geminiReq, originalModel, req.Model, mappedModel) {
 		return nil, s.writeGeminiOpenAIError(c, opts.protocol, http.StatusBadRequest, "invalid_request_error", ImageGenerationPermissionMessage())
+	}
+	if req.MaxTokens == 0 && strings.HasPrefix(strings.ToLower(mappedModel), "gemini-") {
+		if limit := defaultBridgeLimit(account, mappedModel, 0); limit > 0 {
+			geminiReq, err = sjson.SetBytes(geminiReq, "generationConfig.maxOutputTokens", limit)
+			if err != nil {
+				return nil, fmt.Errorf("apply Gemini output limit: %w", err)
+			}
+		}
 	}
 	geminiReq = prepareGeminiFunctionTurns(geminiReq)
 	geminiReq = applyGeminiCompatThinkingConfig(geminiReq, claudeBody, mappedModel, clientStream)

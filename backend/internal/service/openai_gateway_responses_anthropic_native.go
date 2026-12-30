@@ -76,7 +76,7 @@ func (s *OpenAIGatewayService) forwardResponsesViaNativeAnthropic(
 		return nil, err
 	}
 	responsesReq.Model = upstreamModel
-	anthropicReq, err := convertClaudeResponsesBridgeRequest(&responsesReq, ingressBody)
+	anthropicReq, err := convertClaudeResponsesBridgeRequest(account, &responsesReq, ingressBody)
 	if err != nil {
 		writeResponsesError(c, http.StatusBadRequest, "invalid_request_error", err.Error())
 		return nil, fmt.Errorf("convert responses to anthropic: %w", err)

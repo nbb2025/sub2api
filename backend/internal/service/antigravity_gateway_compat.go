@@ -14,6 +14,7 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/pkg/apicompat"
 	"github.com/gin-gonic/gin"
 	"github.com/tidwall/gjson"
+	"github.com/tidwall/sjson"
 )
 
 type antigravityCompatProtocol uint8
@@ -72,10 +73,7 @@ func (s *AntigravityGatewayService) ForwardAsChatCompletions(
 		return nil, s.writeAntigravityCompatError(c, http.StatusBadRequest, "invalid_request_error", "model is required")
 	}
 
-	responsesRequest, err := apicompat.ChatCompletionsToResponsesForGeminiWithMinOutputTokens(
-		&request,
-		configuredMinOutputTokens(settingServiceConfig(s.settingService)),
-	)
+	responsesRequest, err := chatForGoogleBridge(&request)
 	if err != nil {
 		if writeChatInputAudioValidationError(c, err) {
 			return nil, err
@@ -143,6 +141,9 @@ func (s *AntigravityGatewayService) ForwardAsResponses(
 		return nil, s.writeAntigravityCompatError(c, http.StatusBadRequest, "invalid_request_error", "model is required")
 	}
 
+	if err := restoreResponsesLimit(&request, body); err != nil {
+		return nil, s.writeAntigravityCompatError(c, http.StatusBadRequest, "invalid_request_error", err.Error())
+	}
 	claudeRequest, err := convertAntigravityCompatResponsesToAnthropic(&request)
 	if err != nil {
 		return nil, s.writeAntigravityCompatError(c, http.StatusBadRequest, "invalid_request_error", err.Error())
@@ -220,7 +221,8 @@ func convertAntigravityCompatResponsesToAnthropic(request *apicompat.ResponsesRe
 			request.Input = rewritten
 		}
 	}
-	return apicompat.ResponsesToAnthropicRequest(request)
+	// Apply provider-specific ceilings only after resolving the target.
+	return messagesForGoogleBridge(request)
 }
 
 func preserveChatCompletionTokenLimit(request *apicompat.ChatCompletionsRequest, claudeRequest *apicompat.AnthropicRequest) {
@@ -315,6 +317,19 @@ func (s *AntigravityGatewayService) prepareAntigravityCompatCall(
 	if err != nil {
 		_ = s.writeAntigravityCompatError(c, http.StatusBadRequest, "invalid_request_error", err.Error())
 		return nil, err
+	}
+	if claudeRequest.MaxTokens == 0 {
+		// Gemini reads the wire body, Claude reads the decoded request.
+		if strings.HasPrefix(strings.ToLower(mappedModel), "gemini-") {
+			if limit := defaultBridgeLimit(account, mappedModel, 0); limit > 0 {
+				request.claudeBody, err = sjson.SetBytes(request.claudeBody, "max_tokens", min(limit, antigravityCompatMaxTokens))
+				if err != nil {
+					return nil, fmt.Errorf("apply Antigravity output limit: %w", err)
+				}
+			}
+		} else if isClaudeOutputTarget(mappedModel) {
+			claudeRequest.MaxTokens = min(defaultBridgeLimit(account, mappedModel, antigravityCompatMaxTokens), antigravityCompatMaxTokens)
+		}
 	}
 	geminiBody, err := s.buildAntigravityCompatGeminiBody(ctx, request.claudeBody, &claudeRequest, projectID, mappedModel)
 	if err != nil {
