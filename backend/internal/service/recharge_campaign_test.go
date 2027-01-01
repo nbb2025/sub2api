@@ -179,6 +179,10 @@ func TestRechargePostgres(t *testing.T) {
 	require.NoError(t, err)
 	exec(string(mgmt))
 	exec(string(mgmt))
+	rewardsDDL, err := migrations.FS.ReadFile("257_recharge_rewards_and_edits.sql")
+	require.NoError(t, err)
+	exec(string(rewardsDDL))
+	exec(string(rewardsDDL))
 	repo := &campaignUsers{}
 	s := &PaymentService{entClient: c, userRepo: repo, configService: NewPaymentConfigService(c, &paymentConfigSettingRepoStub{values: map[string]string{SettingBalanceRechargeMult: "0.2"}}, nil)}
 	r := exampleRecharge()
@@ -1109,6 +1113,136 @@ func TestRechargePostgres(t *testing.T) {
 	require.Len(t, owner.Mine, 1)
 	require.Equal(t, "open", owner.Mine[0].State)
 	require.True(t, owner.Mine[0].Expires.After(owner.ServerNow))
+
+	t.Run("account reward inbox and campaign revisions", func(t *testing.T) {
+		// No real orders, users or providers. This test owns its PostgreSQL schema.
+		exec("UPDATE recharge_campaigns SET enabled=false")
+		exec("ALTER TABLE users ADD COLUMN IF NOT EXISTS email text; INSERT INTO users(id,email) VALUES (501,'a@example.invalid'),(502,'b@example.invalid')")
+		offer := RechargeCampaign{Title: "Historical campaign", Kind: "draw", Currency: "CNY", Face: 100, Limit: 100, Start: time.Now().Add(-time.Hour), End: time.Now().Add(3 * time.Hour), Prizes: []RechargePrize{{Cents: 50, Count: 99}, {Cents: 0, Count: 1}}}
+		cid := add(offer)
+		edit := func(v int64, r RechargeCampaign) error {
+			return s.EditCampaign(ctx, cid, 1, RechargeCampaignEdit{Revision: &v, Rules: r})
+		}
+		require.NoError(t, order(601, 501, nil))
+		pay(601)
+		notice, err := s.ClaimRechargeNotice(ctx, 501, 601)
+		require.NoError(t, err)
+		require.Equal(t, "waiting", notice.State)
+		bigger := offer
+		bigger.Prizes = []RechargePrize{{Cents: 50, Count: 101}, {Cents: 0, Count: 1}}
+		require.ErrorContains(t, edit(1, bigger), "待结算")
+		offer.Face = 500
+		require.NoError(t, edit(1, offer), "future checkouts may use a new threshold")
+		require.Equal(t, 100, scalar("SELECT draws FROM recharge_entries WHERE order_id=601"))
+		require.ErrorContains(t, edit(1, offer), "刷新")
+		sweep()
+		sweep()
+		require.Equal(t, 100, scalar("SELECT count(*) FROM recharge_rewards WHERE order_id=601"))
+		require.Equal(t, 4950, scalar("SELECT (100*balance)::int FROM users WHERE id=501"))
+		foreign, err := s.ClaimRechargeNotice(ctx, 502, 601)
+		require.NoError(t, err)
+		require.Equal(t, "none", foreign.State)
+		var notices [8]RechargeNotice
+		var errs [8]error
+		var callers sync.WaitGroup
+		for i := range notices {
+			callers.Add(1)
+			go func() { defer callers.Done(); notices[i], errs[i] = s.ClaimRechargeNotice(ctx, 501, 601) }()
+		}
+		callers.Wait()
+		ready := 0
+		for i, n := range notices {
+			require.NoError(t, errs[i])
+			if n.State == "ready" {
+				ready++
+				require.Equal(t, 100, n.Tickets)
+				require.Len(t, n.Items, 100)
+				require.Contains(t, string(n.Items[0]), `"order_id": 601`)
+				require.NotContains(t, string(n.Items[0]), "email")
+			} else {
+				require.Equal(t, "none", n.State)
+			}
+		}
+		require.Equal(t, 1, ready)
+		require.Equal(t, 0, scalar("SELECT count(*) FROM recharge_rewards WHERE order_id=601 AND revealed_at IS NOT NULL"))
+		one := []RechargeTicket{{Order: 601, Slot: 1}}
+		require.NoError(t, s.RevealRechargeTickets(ctx, 502, one))
+		require.Error(t, s.RevealRechargeTickets(ctx, 501, []RechargeTicket{{Order: 601, Slot: 0}}))
+		require.Error(t, s.RevealRechargeTickets(ctx, 501, make([]RechargeTicket, 101)))
+		require.Equal(t, 0, scalar("SELECT count(*) FROM recharge_rewards WHERE order_id=601 AND revealed_at IS NOT NULL"))
+		for range 2 {
+			require.NoError(t, s.RevealRechargeTickets(ctx, 501, one))
+		}
+		require.Equal(t, 1, scalar("SELECT count(*) FROM recharge_rewards WHERE order_id=601 AND revealed_at IS NOT NULL"))
+		current, err := s.RechargeOverview(ctx, 501)
+		require.NoError(t, err)
+		require.Len(t, current.Rewards, 100)
+		require.Contains(t, string(current.Rewards[0]), `"revealed": true`)
+		require.Contains(t, string(current.Rewards[1]), `"revealed": false`)
+		page, err := s.RechargeRewardHistory(ctx, 501, "")
+		require.NoError(t, err)
+		require.Len(t, page.Items, 50)
+		require.Equal(t, "601:50", page.Next)
+		require.NotContains(t, string(page.Items[0]), "email")
+		require.NotContains(t, string(page.Items[0]), "user_id")
+		require.NotContains(t, string(page.Items[0]), "recharge_code")
+		_, err = s.RechargeRewardHistory(ctx, 502, page.Next)
+		require.Error(t, err)
+		_, err = s.RechargeRewardHistory(ctx, 501, "601:x")
+		require.Error(t, err)
+		page, err = s.RechargeRewardHistory(ctx, 501, page.Next)
+		require.NoError(t, err)
+		require.Len(t, page.Items, 50)
+		require.Empty(t, page.Next)
+		require.Contains(t, string(page.Items[0]), `"slot": 51`)
+		for _, q := range []string{"a@example.invalid", "#501", "601"} {
+			report, err := s.AdminRechargeRewards(ctx, cid, "", q)
+			require.NoError(t, err)
+			require.Len(t, report.Items, 30)
+			require.Contains(t, string(report.Items[0]), "a@example.invalid")
+			require.Equal(t, "601:30", report.Next)
+		}
+		report, err := s.AdminRechargeRewards(ctx, cid, "", "#502")
+		require.NoError(t, err)
+		require.Empty(t, report.Items)
+		bad := offer
+		bad.Prizes = []RechargePrize{{Cents: 50, Count: 98}, {Cents: 0, Count: 1}}
+		require.Error(t, edit(2, bad))
+		bad.Prizes = bad.Prizes[:1]
+		bad.Prizes[0].Count = 99
+		require.Error(t, edit(2, bad), "zero outcomes also retain their consumed count")
+		bad = offer
+		bad.Limit = 90
+		require.Error(t, edit(2, bad))
+		// Preserve names on legacy records as well as newly created tickets.
+		exec("UPDATE recharge_rewards SET award_title=NULL WHERE order_id=601 AND slot=1")
+		bigger.Title = "Renamed campaign"
+		bigger.Face = 500
+		bigger.End = offer.End.Add(24 * time.Hour)
+		require.NoError(t, edit(2, bigger))
+		require.Equal(t, 2, scalar(fmt.Sprintf("SELECT count(*) FROM recharge_team_events WHERE campaign_id=%d AND action='edit_campaign' AND actor_id=1", cid)))
+		current, err = s.RechargeOverview(ctx, 501)
+		require.NoError(t, err)
+		require.Equal(t, []RechargePrize{{Cents: 50, Count: 2}, {Cents: 0, Count: 0}}, current.Offers[0].Remaining)
+		require.Contains(t, string(current.Rewards[0]), offer.Title)
+		require.Contains(t, string(current.Rewards[1]), offer.Title)
+		require.Equal(t, bigger.Title, current.Offers[0].Rules.Title)
+		require.NoError(t, order(602, 502, nil))
+		require.Equal(t, 20, scalar("SELECT draws FROM recharge_entries WHERE order_id=602"))
+		pay(602)
+		sweep()
+		afterRename, err := s.RechargeRewardHistory(ctx, 502, "")
+		require.NoError(t, err)
+		require.Len(t, afterRename.Items, 2)
+		require.Contains(t, string(afterRename.Items[0]), bigger.Title)
+		require.NoError(t, s.RevealRechargeTickets(ctx, 502, []RechargeTicket{{Order: 602, Slot: 1}, {Order: 602, Slot: 2}}))
+		notice, err = s.ClaimRechargeNotice(ctx, 502, 602)
+		require.NoError(t, err)
+		require.Equal(t, "none", notice.State)
+		require.Equal(t, 100, scalar("SELECT (100*balance)::int FROM users WHERE id=502"))
+		require.Equal(t, 4950, scalar("SELECT (100*balance)::int FROM users WHERE id=501"))
+		require.Equal(t, 102, scalar("SELECT count(*) FROM recharge_rewards WHERE order_id IN (601,602)"))
+	})
 
 }
 

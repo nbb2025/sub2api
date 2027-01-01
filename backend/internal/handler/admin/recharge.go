@@ -32,6 +32,28 @@ func (h *PaymentHandler) CreateCampaign(c *gin.Context) {
 	response.Success(c, gin.H{"id": id})
 }
 
+func (h *PaymentHandler) EditCampaign(c *gin.Context) {
+	actor, ok := middleware.GetAuthSubjectFromContext(c)
+	if !ok {
+		response.Unauthorized(c, "请重新登录")
+		return
+	}
+	id, ok := parseIDParam(c, "id")
+	if !ok {
+		return
+	}
+	var change service.RechargeCampaignEdit
+	if c.ShouldBindJSON(&change) != nil {
+		response.BadRequest(c, "请检查活动设置")
+		return
+	}
+	if err := h.paymentService.EditCampaign(c.Request.Context(), id, actor.UserID, change); err != nil {
+		response.ErrorFrom(c, err)
+		return
+	}
+	response.Success(c, gin.H{"ok": true})
+}
+
 func (h *PaymentHandler) SetCampaignEnabled(c *gin.Context) {
 	id, ok := parseIDParam(c, "id")
 	if !ok {
@@ -49,6 +71,20 @@ func (h *PaymentHandler) SetCampaignEnabled(c *gin.Context) {
 		return
 	}
 	response.Success(c, gin.H{"enabled": *body.Enabled})
+}
+
+func (h *PaymentHandler) CampaignRewards(c *gin.Context) {
+	id, ok := parseIDParam(c, "id")
+	if !ok {
+		return
+	}
+	c.Header("Cache-Control", "private, no-store")
+	result, err := h.paymentService.AdminRechargeRewards(c.Request.Context(), id, c.Query("cursor"), c.Query("q"))
+	if err != nil {
+		response.ErrorFrom(c, err)
+		return
+	}
+	response.Success(c, result)
 }
 
 func (h *PaymentHandler) AdminTeams(c *gin.Context) {

@@ -29,7 +29,7 @@ func reserveCard(ctx context.Context, c *dbent.Client, o *dbent.PaymentOrder, cu
 	offers, err := campaignJSON[RechargeOffer](ctx, c, `SELECT jsonb_build_object('id',id,'rules',rules)
 		FROM recharge_campaigns WHERE enabled AND (rules->>'card_rate')::int>0
 		AND rules->>'currency'=$1 AND (rules->>'face')::bigint<=$2
-		AND (rules->>'start')::timestamptz<=now() AND (rules->>'end')::timestamptz>now() ORDER BY id`, currency, principal)
+		AND (rules->>'start')::timestamptz<=now() AND (rules->>'end')::timestamptz>now() ORDER BY id FOR SHARE`, currency, principal)
 	if err != nil || len(offers) == 0 {
 		return err
 	}

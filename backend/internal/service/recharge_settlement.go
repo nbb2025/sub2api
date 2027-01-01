@@ -157,16 +157,16 @@ func advanceTeam(ctx context.Context, c *dbent.Client, code string, r RechargeCa
 	if err != nil {
 		return err
 	}
-	_, err = c.ExecContext(ctx, `INSERT INTO recharge_rewards(order_id,slot,cents)
-		SELECT order_id,0,$2 FROM `+rechargeSeats+` e WHERE team_code=$1 AND state='counted'`, code, (extra*int64(rate)+5)/10)
+	_, err = c.ExecContext(ctx, `INSERT INTO recharge_rewards(order_id,slot,cents,award_title)
+		SELECT order_id,0,$2,$3 FROM `+rechargeSeats+` e WHERE team_code=$1 AND state='counted'`, code, (extra*int64(rate)+5)/10, r.Title)
 	if err != nil {
 		return err
 	}
 	if r.Leader && hostPresent {
 		bonus := (extra*int64(leader-10) + 5) / 10
-		_, err = c.ExecContext(ctx, `INSERT INTO recharge_rewards(order_id,slot,cents,credited_at)
-			SELECT order_id,-1,$3,CASE WHEN $3::bigint=0 THEN now() END FROM recharge_entries
-			WHERE team_code=$1 AND user_id=$2 AND state='counted'`, code, host, bonus)
+		_, err = c.ExecContext(ctx, `INSERT INTO recharge_rewards(order_id,slot,cents,credited_at,award_title)
+			SELECT order_id,-1,$3,CASE WHEN $3::bigint=0 THEN now() END,$4 FROM recharge_entries
+			WHERE team_code=$1 AND user_id=$2 AND state='counted'`, code, host, bonus, r.Title)
 	}
 	return err
 }
@@ -208,8 +208,8 @@ func drawRecharge(ctx context.Context, c *dbent.Client, id, order, uid int64, r 
 				index -= p.Count
 				continue
 			}
-			if _, err = c.ExecContext(ctx, `INSERT INTO recharge_rewards(order_id,slot,cents,credited_at)
-                VALUES($1,$2,$3,CASE WHEN $3::bigint=0 THEN now() END)`, order, slot, p.Cents); err != nil {
+			if _, err = c.ExecContext(ctx, `INSERT INTO recharge_rewards(order_id,slot,cents,credited_at,award_title)
+                VALUES($1,$2,$3,CASE WHEN $3::bigint=0 THEN now() END,$4)`, order, slot, p.Cents, r.Title); err != nil {
 				return 0, err
 			}
 			remaining[i].Count--

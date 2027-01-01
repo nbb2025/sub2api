@@ -50,7 +50,7 @@ func TestRechargeManagementPostgres(t *testing.T) {
  CREATE TABLE user_affiliate_ledger(id bigint,user_id bigint,action text,amount numeric,created_at timestamptz);
  CREATE TABLE redeem_codes(id bigint,value numeric,type text,used_by bigint,status text,used_at timestamptz);
  INSERT INTO users(id,email) VALUES(1,'host@example.invalid'),(2,'guest@example.invalid'),(3,'other@example.invalid')`)
-	for _, name := range []string{"092_payment_orders.sql", "093_payment_audit_logs.sql", "102_add_out_trade_no_to_payment_orders.sql", "254_recharge_campaigns.sql", "255_recharge_team_management.sql", "255_recharge_team_management.sql"} {
+	for _, name := range []string{"092_payment_orders.sql", "093_payment_audit_logs.sql", "102_add_out_trade_no_to_payment_orders.sql", "254_recharge_campaigns.sql", "255_recharge_team_management.sql", "255_recharge_team_management.sql", "257_recharge_rewards_and_edits.sql"} {
 		raw, err := migrations.FS.ReadFile(name)
 		require.NoError(t, err)
 		run(string(raw))
@@ -262,6 +262,35 @@ func TestRechargeManagementPostgres(t *testing.T) {
 	require.NoError(t, err)
 	require.NotContains(t, string(rewards), "makeup")
 
+	t.Run("both reward histories project only verified credits in their scope", func(t *testing.T) {
+		mine, err := svc.RechargeRewardHistory(ctx, 1, "")
+		require.NoError(t, err)
+		raw, err := json.Marshal(mine.Items)
+		require.NoError(t, err)
+		require.Equal(t, 1, strings.Count(string(raw), "\"makeup\":2000"))
+		require.NotContains(t, string(raw), "adjustment_id")
+		require.NotContains(t, string(raw), "email")
+		require.NotContains(t, string(raw), "recharge_code")
+		require.NotContains(t, string(raw), "out_trade_no")
+		for _, filter := range []string{"#1", "host@example.invalid", "1"} {
+			admin, err := svc.AdminRechargeRewards(ctx, 1, "", filter)
+			require.NoError(t, err)
+			require.Len(t, admin.Items, 2, "group and leader reward only")
+			records, err := json.Marshal(admin.Items)
+			require.NoError(t, err)
+			require.Equal(t, 1, strings.Count(string(records), "\"makeup\":2000"))
+			require.Contains(t, string(records), "makeup_at")
+			require.NotContains(t, string(records), "adjustment_id")
+			require.NotContains(t, string(records), "guest@example.invalid")
+		}
+		draws, err := svc.AdminRechargeRewards(ctx, 2, "", "#1")
+		require.NoError(t, err)
+		require.Len(t, draws.Items, 3)
+		for _, draw := range draws.Items {
+			require.NotContains(t, string(draw), "makeup")
+		}
+	})
+
 	t.Run("team survives a full page of newer draws", func(t *testing.T) {
 		run(`INSERT INTO payment_orders(id,user_id,amount,pay_amount,expires_at,status,paid_at)
  VALUES(91,1,18,90,now()+interval '1h','COMPLETED',now());
@@ -314,6 +343,17 @@ func TestRechargeManagementPostgres(t *testing.T) {
 		raw, err := json.Marshal(o)
 		require.NoError(t, err)
 		require.NotContains(t, string(raw), "makeup")
+		report, err := svc.AdminRechargeRewards(ctx, 1, "", "#1")
+		require.NoError(t, err)
+		records, err := json.Marshal(report.Items)
+		require.NoError(t, err)
+		require.Contains(t, string(records), "\"makeup_conflict\":true")
+		require.NotContains(t, string(records), "\"makeup\":")
+		mine, err := svc.RechargeRewardHistory(ctx, 1, "")
+		require.NoError(t, err)
+		private, err := json.Marshal(mine.Items)
+		require.NoError(t, err)
+		require.NotContains(t, string(private), "makeup")
 		// A different eligible adjustment for the same amount is legitimate.
 		run(`INSERT INTO redeem_codes VALUES(85,20,'admin_balance',1,'used',now());
  UPDATE payment_audit_logs SET detail=replace(detail,'"adjustment_id":81','"adjustment_id":85') WHERE order_id='92'`)

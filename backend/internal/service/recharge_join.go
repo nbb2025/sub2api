@@ -45,7 +45,7 @@ func bindRecharge(ctx context.Context, c *dbent.Client, o *dbent.PaymentOrder, r
             LEAST((rules->>'limit')::int,$4::bigint/(rules->>'face')::bigint)
             FROM recharge_campaigns WHERE enabled AND rules->>'kind'='draw' AND rules->>'currency'=$5
             AND (rules->>'start')::timestamptz<=now() AND (rules->>'end')::timestamptz>now()
-            AND $4::bigint >= (rules->>'face')::bigint`, o.ID, o.UserID, o.ExpiresAt, rechargeCents(principal), req.campaignCurrency)
+            AND $4::bigint >= (rules->>'face')::bigint FOR SHARE`, o.ID, o.UserID, o.ExpiresAt, rechargeCents(principal), req.campaignCurrency)
 		if err != nil {
 			return err
 		}

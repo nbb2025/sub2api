@@ -120,6 +120,12 @@ func postedTeamCredits(ctx context.Context, c *dbent.Client, orders []int64, use
 // Add fields only to the relevant records on the requested page. Neither
 // customer nor admin responses need the operator, audit details, or balances.
 func attachTeamCredits(ctx context.Context, c *dbent.Client, rows []json.RawMessage, userID int64, mine []RechargeTeamView) error {
+	return projectTeamCredits(ctx, c, rows, userID, mine, userID == 0)
+}
+
+// Admin history has one reward per row. The team management page has
+// member arrays. Both must use the same verified balance adjustments.
+func projectTeamCredits(ctx context.Context, c *dbent.Client, rows []json.RawMessage, userID int64, mine []RechargeTeamView, teamPage bool) error {
 	type record struct {
 		Order    int64 `json:"order_id"`
 		Slot     int   `json:"slot"`
@@ -136,7 +142,7 @@ func attachTeamCredits(ctx context.Context, c *dbent.Client, rows []json.RawMess
 	index := make([][]int64, len(rows))
 	var ids []int64
 	for i, raw := range rows {
-		if userID > 0 {
+		if !teamPage {
 			var r record
 			if err := json.Unmarshal(raw, &r); err != nil {
 				return err
@@ -183,18 +189,18 @@ func attachTeamCredits(ctx context.Context, c *dbent.Client, rows []json.RawMess
 				if err = json.Unmarshal(rows[i], &row); err != nil {
 					return err
 				}
-				if userID == 0 {
+				if teamPage {
 					if err = json.Unmarshal(row["members"], &members); err != nil {
 						return err
 					}
 				}
 			}
 			dest := row
-			if userID == 0 {
+			if teamPage {
 				dest = members[j]
-				if credit.Conflict {
-					dest["makeup_conflict"] = json.RawMessage("true")
-				}
+			}
+			if userID == 0 && credit.Conflict {
+				dest["makeup_conflict"] = json.RawMessage("true")
 			}
 			if credit.Cents == 0 {
 				continue
@@ -211,7 +217,7 @@ func attachTeamCredits(ctx context.Context, c *dbent.Client, rows []json.RawMess
 		if row == nil {
 			continue
 		}
-		if userID == 0 {
+		if teamPage {
 			row["members"], err = json.Marshal(members)
 			if err != nil {
 				return err

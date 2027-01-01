@@ -166,23 +166,51 @@ func campaignJSON[T any](ctx context.Context, c *dbent.Client, query string, arg
 	return out, rows.Err()
 }
 
-func (s *PaymentService) CreateCampaign(ctx context.Context, r RechargeCampaign) (int64, error) {
-	r.Title = strings.TrimSpace(r.Title)
+func (s *PaymentService) validateCampaign(ctx context.Context, r RechargeCampaign) error {
 	if err := r.validate(); err != nil {
-		return 0, err
+		return err
 	}
 	if r.Kind != rechargeDraw {
 		cfg, err := s.configService.GetPaymentConfig(ctx)
 		if err != nil {
-			return 0, err
+			return err
 		}
 		price := r.quote(cfg.BalanceRechargeMultiplier)
 		if price.Credit <= 0 || price.Pay <= 0 || price.Extra <= 0 {
-			return 0, infraerrors.BadRequest("INVALID_PRICE", "当前档位无法产生有效的拼团优惠")
+			return infraerrors.BadRequest("INVALID_PRICE", "当前档位无法产生有效的拼团优惠")
 		}
 		if _, err = s.validateOrderInput(ctx, CreateOrderRequest{OrderType: payment.OrderTypeBalance, Amount: float64(price.Pay) / 100}, cfg); err != nil {
-			return 0, err
+			return err
 		}
+	}
+	return nil
+}
+
+func (s *PaymentService) checkCampaignActivation(ctx context.Context, c *dbent.Client, id int64, r RechargeCampaign) error {
+	if r.PermanentAff && (s.affiliateService == nil || !s.affiliateService.IsEnabled(ctx)) {
+		return campaignConflict("请先开启系统邀请返利，再开启含永久 AFF 的活动")
+	}
+	if r.CardRate > 0 {
+		var peak int
+		err := campaignRow(ctx, c, `WITH events AS (
+			    SELECT (rules->>'start')::timestamptz a,(rules->>'end')::timestamptz b,(rules->>'card_rate')::int rate
+			    FROM recharge_campaigns WHERE id<>$1 AND enabled AND rules->>'currency'=$2 AND (rules->>'card_rate')::int>0
+			), points AS (SELECT $3::timestamptz ts UNION SELECT a FROM events WHERE a>=$3 AND a<$4)
+			SELECT coalesce(max((SELECT sum(rate) FROM events WHERE a<=ts AND b>ts)),0) FROM points`, []any{id, r.Currency, r.Start, r.End}, &peak)
+		if err != nil {
+			return err
+		}
+		if peak+r.CardRate > 100 {
+			return campaignConflict("同币种同一时段团卡掉落概率合计不能超过 100%")
+		}
+	}
+	return nil
+}
+
+func (s *PaymentService) CreateCampaign(ctx context.Context, r RechargeCampaign) (int64, error) {
+	r.Title = strings.TrimSpace(r.Title)
+	if err := s.validateCampaign(ctx, r); err != nil {
+		return 0, err
 	}
 	raw, err := json.Marshal(r)
 	if err != nil {
@@ -211,25 +239,11 @@ func (s *PaymentService) EnableCampaign(ctx context.Context, id int64, enabled b
 		if err != nil {
 			return err
 		}
-		if r.PermanentAff && (s.affiliateService == nil || !s.affiliateService.IsEnabled(ctx)) {
-			return campaignConflict("请先开启系统邀请返利，再开启含永久 AFF 的活动")
-		}
-		if r.CardRate > 0 {
-			var peak int
-			err = campaignRow(ctx, c, `WITH events AS (
-			    SELECT (rules->>'start')::timestamptz a,(rules->>'end')::timestamptz b,(rules->>'card_rate')::int rate
-			    FROM recharge_campaigns WHERE id<>$1 AND enabled AND rules->>'currency'=$2 AND (rules->>'card_rate')::int>0
-			), points AS (SELECT $3::timestamptz ts UNION SELECT a FROM events WHERE a>=$3 AND a<$4)
-			SELECT coalesce(max((SELECT sum(rate) FROM events WHERE a<=ts AND b>ts)),0) FROM points`, []any{id, r.Currency, r.Start, r.End}, &peak)
-			if err != nil {
-				return err
-			}
-			if peak+r.CardRate > 100 {
-				return campaignConflict("同币种同一时段团卡掉落概率合计不能超过 100%")
-			}
+		if err = s.checkCampaignActivation(ctx, c, id, r); err != nil {
+			return err
 		}
 	}
-	res, err := c.ExecContext(ctx, `UPDATE recharge_campaigns SET enabled=$2 WHERE id=$1
+	res, err := c.ExecContext(ctx, `UPDATE recharge_campaigns SET enabled=$2,revision=revision+(enabled<>$2)::int WHERE id=$1
         AND (NOT $2 OR (rules->>'end')::timestamptz > now())`, id, enabled)
 	if err != nil {
 		if strings.Contains(err.Error(), "recharge_one_draw") {

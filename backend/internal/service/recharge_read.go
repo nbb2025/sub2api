@@ -60,6 +60,7 @@ type RechargeOverview struct {
 	Offers       []RechargeOffer     `json:"offers"`
 	Mine         []RechargeTeamView  `json:"mine"`
 	Rewards      []json.RawMessage   `json:"rewards"`
+	RewardCursor string              `json:"reward_cursor,omitempty"`
 }
 
 const teamViewSQL = `SELECT jsonb_build_object(
@@ -190,17 +191,12 @@ func (s *PaymentService) RechargeOverview(ctx context.Context, uid int64) (*Rech
 	for i := range out.Cards {
 		out.Cards[i].Rules.PermanentAff = out.Cards[i].Rules.PermanentAff && affEnabled
 	}
-	out.Rewards, err = campaignJSON[json.RawMessage](ctx, s.entClient, `SELECT jsonb_build_object(
-        'title',c.rules->>'title','cents',r.cents,'slot',r.slot,'order_id',r.order_id,
-        'credited',r.credited_at IS NOT NULL,'time',r.created_at)
-        FROM recharge_entries e JOIN recharge_rewards r USING(order_id)
-        JOIN recharge_campaigns c ON c.id=CASE WHEN r.slot>0 THEN coalesce(e.draw_campaign_id,e.campaign_id) ELSE e.campaign_id END
-        JOIN `+rechargeOrders+` o ON o.id=e.order_id AND o.user_id=e.user_id
-        WHERE e.user_id=$1 AND (r.credited_at IS NOT NULL OR NOT o.refunded) ORDER BY r.created_at DESC,r.slot LIMIT 100`, uid)
-	if err == nil && uid > 0 {
-		err = attachTeamCredits(ctx, s.entClient, out.Rewards, uid, out.Mine)
+	page, err := s.rewardPage(ctx, uid, 0, "", "", out.Mine, 100)
+	if err != nil {
+		return nil, err
 	}
-	return out, err
+	out.Rewards, out.RewardCursor = page.Items, page.Next
+	return out, nil
 }
 
 func (s *PaymentService) AdminCampaigns(ctx context.Context) ([]json.RawMessage, error) {
@@ -217,6 +213,8 @@ func (s *PaymentService) AdminCampaigns(ctx context.Context) ([]json.RawMessage,
         FROM recharge_entries e JOIN recharge_rewards r USING(order_id)
         JOIN `+rechargeOrders+` o ON o.id=e.order_id AND o.user_id=e.user_id)
         SELECT jsonb_build_object('id',c.id,'rules',c.rules,'enabled',c.enabled,'plaza_enabled',c.plaza_enabled,
+        'revision',c.revision,'remaining',c.remaining,
+        'bound',`+campaignBoundSQL+`, 'awaiting_draw',`+campaignAwaitingDrawSQL+`,
         'cards',(SELECT count(*) FROM recharge_cards k WHERE k.campaign_id=c.id AND k.state IN ('ready','used')),
         'opened',(SELECT count(DISTINCT e.team_code) FROM recharge_entries e WHERE e.campaign_id=c.id AND e.state='counted'),
         'active',coalesce(max(p.active),0),'listed',coalesce(max(p.listed),0),'settling',coalesce(max(p.settling),0),
